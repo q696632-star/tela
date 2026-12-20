@@ -4,10 +4,14 @@
 #include "kernels/attn/spark/reblock.h"
 #include "models/common/spectral.h"
 #include "models/h3/dit_spectral.h"
+#include "models/h3/pack.h"
 #include "spectral_oracle.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstring>
+#include <limits>
 #include <random>
 #include <string>
 #include <tuple>
@@ -609,33 +613,33 @@ void test_spectral_speed_refs() {
   check::require(ref_stage_size(46, 80, ref_scale_for_stage(30, 52, 46, 80)) == std::pair(30, 52),
                  "matching-aspect guide shrinks to exact coarse video latent dims");
 
-  const auto on_lay = resize_layout(ref2va, 10, 16, false, scale);
-  const auto baseline_lay = tela::layout::resize_video(ref2va, 10, 16);
-  check::require(on_lay.rows == baseline_lay.rows && on_lay.positions == baseline_lay.positions &&
-                     on_lay.engine_row == baseline_lay.engine_row &&
-                     on_lay.segments.size() == baseline_lay.segments.size(),
-                 "on mode keeps resize_layout bit-exact identical to layout::resize_video");
-
-  const auto speed_lay = resize_layout(ref2va, 10, 16, true, scale);
-  check::require(speed_lay.segments.size() == ref2va.segments.size(),
-                 "speed mode never drops any ref_img or guide segment");
-  check::require(speed_lay.rows < on_lay.rows, "speed mode reduces total coarse-step rows");
+  const auto on_lay = resize_layout(ref2va, 10, 16);
+  const auto speed_lay = resize_layout(ref2va, 10, 16, scale);
+  check::require(on_lay.segments.size() == ref2va.segments.size() && speed_lay.segments.size() == ref2va.segments.size(),
+                 "resize_layout never drops any segment");
+  check::require(speed_lay.rows < on_lay.rows && on_lay.rows < ref2va.rows,
+                 "on shrinks video+target cond, speed also shrinks ref_img");
 
   const auto [exp_h, exp_w] = ref_stage_size(16, 24, scale);
   const std::vector<double> exp_row_at = tela::layout::aligned_spatial_axis(16, 16, 24, exp_h);
   const std::vector<double> exp_col_at = tela::layout::aligned_spatial_axis(24, 16, 24, exp_w);
-  int speed_cond_rows = 0;
+  int on_cond_rows = 0, speed_cond_rows = 0;
   for (std::size_t i = 0; i < speed_lay.segments.size(); ++i) {
     const auto& s_full = ref2va.segments[i];
+    const auto& s_on = on_lay.segments[i];
     const auto& s_spd = speed_lay.segments[i];
-    check::require(s_spd.kind == s_full.kind && s_spd.t == s_full.t, "segment kinds and temporal lengths preserved");
+    check::require(s_on.kind == s_full.kind && s_on.t == s_full.t && s_spd.kind == s_full.kind && s_spd.t == s_full.t,
+                   "segment kinds and temporal lengths preserved");
     if (s_spd.kind == Kind::cond) {
-      check::require(s_spd.h == s_full.h && s_spd.w == s_full.w && (s_spd.end - s_spd.begin) == (s_full.end - s_full.begin),
-                     "Kind::cond (--first-frame) is never shrunk");
+      check::require(s_on.h == 5 && s_on.w == 8 && s_spd.h == 5 && s_spd.w == 8,
+                     "target-grid Kind::cond shrinks to coarse video patch grid in both on and speed");
+      on_cond_rows += s_on.end - s_on.begin;
       speed_cond_rows += s_spd.end - s_spd.begin;
     } else if (s_spd.kind == Kind::ref_img) {
+      check::require(s_on.h == s_full.h && s_on.w == s_full.w, "on mode keeps ref_img at full patch grid");
       check::require(s_spd.h == exp_h / model::patch && s_spd.w == exp_w / model::patch,
-                     "dense ref_img shrinks to expected patch grid");
+                     "speed mode shrinks dense ref_img to expected patch grid");
+      on_cond_rows += s_on.end - s_on.begin;
       speed_cond_rows += s_spd.end - s_spd.begin;
       for (int k = 0; k < s_spd.t; ++k) {
         const int row0 = s_spd.begin + k * s_spd.h * s_spd.w;
@@ -656,26 +660,487 @@ void test_spectral_speed_refs() {
   std::vector<float> cond_video = gaussian(rng, std::size_t(full_cond_rows) * model::video_in);
   const int first_cond_rows = ref2va.segments[1].end - ref2va.segments[1].begin;
   const int sheet_rows = ref2va.segments[2].end - ref2va.segments[2].begin;
+  std::fill_n(cond_video.data(), std::size_t(first_cond_rows) * model::video_in, 1.75f);
   std::fill_n(cond_video.data() + std::size_t(first_cond_rows) * model::video_in,
               std::size_t(sheet_rows) * model::video_in, 2.5f);
 
-  const std::vector<float> shrunk = shrink_cond_video(ref2va, cond_video, scale);
-  check::require(shrunk.size() == std::size_t(speed_cond_rows) * model::video_in,
-                 "shrunk cond_video row count matches resized layout exactly");
-  for (std::size_t i = 0; i < std::size_t(first_cond_rows) * model::video_in; ++i)
-    check::require(shrunk[i] == cond_video[i], "Kind::cond rows survive shrink_cond_video bit-exact");
-  const int shrunk_sheet_rows = speed_lay.segments[2].end - speed_lay.segments[2].begin;
-  for (std::size_t i = 0; i < std::size_t(shrunk_sheet_rows) * model::video_in; ++i)
-    require_near(shrunk[std::size_t(first_cond_rows) * model::video_in + i], 2.5, 1e-5,
+  const std::vector<float> shrunk_on = shrink_cond_video(ref2va, cond_video, 10, 16);
+  check::require(shrunk_on.size() == std::size_t(on_cond_rows) * model::video_in,
+                 "on-mode shrunk cond_video matches resized layout");
+  const int on_first_rows = on_lay.segments[1].end - on_lay.segments[1].begin;
+  for (std::size_t i = 0; i < std::size_t(on_first_rows) * model::video_in; ++i)
+    require_near(shrunk_on[i], 1.75, 1e-5, "on-mode constant Kind::cond preserves amplitude through DCT shrink");
+  const std::size_t ref_floats = std::size_t(full_cond_rows - first_cond_rows) * model::video_in;
+  check::require(std::memcmp(shrunk_on.data() + std::size_t(on_first_rows) * model::video_in,
+                             cond_video.data() + std::size_t(first_cond_rows) * model::video_in,
+                             ref_floats * sizeof(float)) == 0,
+                 "on-mode keeps ref_img rows bit-exact");
+
+  const std::vector<float> shrunk_spd = shrink_cond_video(ref2va, cond_video, 10, 16, scale);
+  check::require(shrunk_spd.size() == std::size_t(speed_cond_rows) * model::video_in,
+                 "speed-mode shrunk cond_video row count matches resized layout exactly");
+  const int spd_first_rows = speed_lay.segments[1].end - speed_lay.segments[1].begin;
+  const int spd_sheet_rows = speed_lay.segments[2].end - speed_lay.segments[2].begin;
+  for (std::size_t i = 0; i < std::size_t(spd_sheet_rows) * model::video_in; ++i)
+    require_near(shrunk_spd[std::size_t(spd_first_rows) * model::video_in + i], 2.5, 1e-5,
                  "constant ref_img sheet preserves amplitude through patchified DCT shrink");
 
-  const std::vector<float> restored = shrink_cond_video(ref2va, cond_video, 1.0);
-  check::require(restored == cond_video, "scale=1.0 restores full cond_video bit-exact");
-  const auto full_restored = resize_layout(ref2va, 16, 24, true, 1.0);
-  check::require(full_restored.rows == ref2va.rows && full_restored.segments.size() == ref2va.segments.size(),
-                 "scale=1.0 restores full layout on sharp detail steps");
-  require_throw([&] { (void)shrink_cond_video(ref2va, std::span<const float>(cond_video.data(), 1), scale); },
+  const std::vector<float> restored = shrink_cond_video(ref2va, cond_video, 16, 24, 1.0);
+  check::require(restored == cond_video, "full-res restore preserves cond_video bit-exact");
+  const auto full_restored = resize_layout(ref2va, 16, 24, 1.0);
+  check::require(full_restored.rows == ref2va.rows && full_restored.positions == ref2va.positions &&
+                     full_restored.engine_row == ref2va.engine_row &&
+                     full_restored.segments.size() == ref2va.segments.size(),
+                 "full-res restore is bit-exact on sharp detail steps");
+  require_throw([&] { (void)shrink_cond_video(ref2va, std::span<const float>(cond_video.data(), 1), 10, 16, scale); },
                 "mismatch", "mismatched cond_video size is rejected");
+}
+
+std::vector<float> unpatchify_h3_frames(const float* rows, int t, int rows_h, int rows_w) {
+  const int h = rows_h * model::patch, w = rows_w * model::patch;
+  std::vector<float> out(std::size_t(t) * model::latent_channels * h * w);
+  const std::size_t plane = std::size_t(h) * w;
+  for (int f = 0; f < t; ++f) {
+    const float* frame_rows = rows + std::size_t(f) * rows_h * rows_w * model::video_in;
+    float* frame_planes = out.data() + std::size_t(f) * model::latent_channels * plane;
+    for (int py = 0; py < rows_h; ++py)
+      for (int px = 0; px < rows_w; ++px) {
+        const float* r = frame_rows + (std::size_t(py) * rows_w + px) * model::video_in;
+        for (int c = 0; c < model::latent_channels; ++c) {
+          float* dst = frame_planes + std::size_t(c) * plane;
+          const std::size_t base = std::size_t(py * 2) * w + px * 2;
+          dst[base] = r[c * 4 + 0];
+          dst[base + 1] = r[c * 4 + 1];
+          dst[base + w] = r[c * 4 + 2];
+          dst[base + w + 1] = r[c * 4 + 3];
+        }
+      }
+  }
+  return out;
+}
+
+std::vector<float> make_textured_latent(std::mt19937_64& rng, int t, int h, int w) {
+  std::normal_distribution<double> dist(0.0, 0.5);
+  std::vector<float> out(std::size_t(model::latent_channels) * t * h * w);
+  for (int c = 0; c < model::latent_channels; ++c)
+    for (int f = 0; f < t; ++f)
+      for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+          const double wave = std::cos(oracle::k_pi * (y + 0.5) * (1 + (c % 4)) / h) *
+                              std::cos(oracle::k_pi * (x + 0.5) * (1 + ((c + f) % 5)) / w);
+          out[((std::size_t(c) * t + f) * h + y) * w + x] = float(dist(rng) + 1.5 * wave);
+        }
+  return out;
+}
+
+void check_target_cond_matches_video(const tela::layout::Layout& lay, const tela::layout::Layout& full,
+                                     const std::string& label) {
+  using tela::layout::Kind;
+  const auto& vid = lay.segments.back();
+  check::require(vid.kind == Kind::video, label + ": trailing segment is video");
+  const auto pos_of = [](const tela::layout::Layout& l, int row) -> std::array<double, 3> {
+    const double* p = l.positions.data() + std::size_t(l.engine_row[row]) * 3;
+    return {p[0], p[1], p[2]};
+  };
+  for (std::size_t si = 0; si < lay.segments.size(); ++si) {
+    const auto& s = lay.segments[si];
+    const auto& sf = full.segments[si];
+    if (s.kind != Kind::cond || s.is_sparse || sf.h != full.segments.back().h || sf.w != full.segments.back().w) continue;
+    check::require(s.h == vid.h && s.w == vid.w && (s.end - s.begin) == s.t * vid.h * vid.w,
+                   label + ": target-grid cond matches video patch grid");
+    for (int k = 0; k < s.t; ++k) {
+      const double full_t = pos_of(full, sf.begin + k * sf.h * sf.w)[0];
+      int vid_k = -1;
+      for (int vk = 0; vk < vid.t; ++vk) {
+        if (std::abs(pos_of(lay, vid.begin + vk * vid.h * vid.w)[0] - full_t) <= 1e-12) {
+          vid_k = vk;
+          break;
+        }
+      }
+      for (int i = 0; i < s.h; ++i)
+        for (int j = 0; j < s.w; ++j) {
+          const auto pc = pos_of(lay, s.begin + (k * s.h + i) * s.w + j);
+          const auto pv = pos_of(lay, vid.begin + ((vid_k >= 0 ? vid_k : 0) * vid.h + i) * vid.w + j);
+          require_near(pc[0], full_t, 1e-12, label + ": cond preserves exact t");
+          if (vid_k >= 0) require_near(pc[0], pv[0], 1e-12, label + ": cond t matches video t");
+          require_near(pc[1], pv[1], 1e-12, label + ": cond y matches video y");
+          require_near(pc[2], pv[2], 1e-12, label + ": cond x matches video x");
+        }
+    }
+  }
+}
+
+void test_pack_target_grid_cond_resize() {
+  using tela::layout::Kind;
+  using tela::layout::Segment;
+  std::mt19937_64 rng(468);
+
+  const std::tuple<int, int, int, int, const char*> geometries[] = {
+      {84, 46, 54, 30, "portrait_468"},
+      {46, 80, 30, 52, "landscape"},
+  };
+  for (const auto [full_h, full_w, coarse_h, coarse_w, tag] : geometries) {
+    const int frames = 22;
+    tela_inputs in{};
+    in.height = full_h * model::latent_pixels;
+    in.width = full_w * model::latent_pixels;
+    in.frames = frames;
+    in.seed = 42;
+    in.prompt = "issue 468 target-grid cond alignment";
+
+    tela::engine::PackSettings ps;
+    ps.knots = {1.0f, 0.9730f, 0.9231f, 0.8000f, 0.5714f, 0.3333f, 0.0f};
+    ps.audio_mode = tela::engine::AudioMode::generate;
+
+    tela::engine::Prompt neg;
+    neg.tags.assign(25, 1);
+    neg.states.assign(std::size_t(25) * model::text_dim, __nv_bfloat16(0.f));
+
+    auto run_packed_case = [&](const char* kind_tag, std::vector<tela::engine::Keyframe> kfs) {
+      tela::engine::Encoded enc;
+      enc.prompt.tags.assign(40, 1);
+      enc.prompt.states.assign(std::size_t(40) * model::text_dim, __nv_bfloat16(0.f));
+      enc.keyframes = std::move(kfs);
+      const model::Request req = tela::engine::pack(enc, in, ps);
+      const tela::layout::Layout uncond = tela::engine::build_uncond_layout(req.layout, neg);
+      const std::string label = std::string(tag) + "/" + kind_tag;
+
+      for (const double ref_scale : {1.0, ref_scale_for_stage(coarse_h, coarse_w, full_h, full_w)}) {
+        const tela::layout::Layout r_cond = resize_layout(req.layout, coarse_h, coarse_w, ref_scale);
+        const tela::layout::Layout r_uncond = resize_layout(uncond, coarse_h, coarse_w, ref_scale);
+        check_target_cond_matches_video(r_cond, req.layout, label + "/cond");
+        check_target_cond_matches_video(r_uncond, uncond, label + "/uncond");
+
+        const std::vector<float> shrunk = shrink_cond_video(req.layout, req.cond_video, coarse_h, coarse_w, ref_scale);
+        std::size_t exp_rows = 0;
+        for (const Segment& s : r_cond.segments)
+          if (s.kind == Kind::cond || s.kind == Kind::ref_img) exp_rows += std::size_t(s.end - s.begin);
+        check::require(shrunk.size() == exp_rows * model::video_in, label + ": shrunk cond_video matches layout rows");
+
+        std::size_t src_off = 0, dst_off = 0;
+        for (std::size_t si = 0; si < req.layout.segments.size(); ++si) {
+          const Segment& sf = req.layout.segments[si];
+          const Segment& sc = r_cond.segments[si];
+          if (sf.kind != Kind::cond && sf.kind != Kind::ref_img) continue;
+          const std::size_t src_n = std::size_t(sf.end - sf.begin);
+          const std::size_t dst_n = std::size_t(sc.end - sc.begin);
+          if (sf.kind == Kind::cond) {
+            const std::vector<float> src_planes =
+                unpatchify_h3_frames(req.cond_video.data() + src_off * model::video_in, sf.t, sf.h, sf.w);
+            const std::vector<float> got_planes =
+                unpatchify_h3_frames(shrunk.data() + dst_off * model::video_in, sc.t, sc.h, sc.w);
+            const int slices = sf.t * model::latent_channels;
+            std::vector<float> freq(src_planes.size()), crop(got_planes.size()), want(got_planes.size());
+            oracle::dct2d_ortho(src_planes.data(), freq.data(), slices, full_h, full_w);
+            const double amp = std::sqrt((double(coarse_h) * coarse_w) / (double(full_h) * full_w));
+            for (int s = 0; s < slices; ++s)
+              for (int y = 0; y < coarse_h; ++y)
+                for (int x = 0; x < coarse_w; ++x)
+                  crop[(std::size_t(s) * coarse_h + y) * coarse_w + x] =
+                      float(amp * freq[(std::size_t(s) * full_h + y) * full_w + x]);
+            oracle::idct2d_ortho(crop.data(), want.data(), slices, coarse_h, coarse_w);
+            check::require(check::rel_l2(got_planes, want) < 1e-5,
+                           label + ": shrunk Kind::cond matches FP64 2D-DCT oracle");
+          }
+          src_off += src_n;
+          dst_off += dst_n;
+        }
+      }
+
+      const tela::layout::Layout restored_lay = resize_layout(req.layout, full_h, full_w, 1.0);
+      const std::vector<float> restored_cv = shrink_cond_video(req.layout, req.cond_video, full_h, full_w, 1.0);
+      check::require(restored_lay.positions == req.layout.positions &&
+                         restored_lay.engine_row == req.layout.engine_row && restored_cv == req.cond_video,
+                     label + ": full-res restore is bit-exact");
+
+      const tela::layout::Layout one_axis_h = resize_layout(req.layout, coarse_h, full_w, 1.0);
+      const tela::layout::Layout one_axis_w = resize_layout(req.layout, full_h, coarse_w, 1.0);
+      check_target_cond_matches_video(one_axis_h, req.layout, label + "/1axis_h");
+      check_target_cond_matches_video(one_axis_w, req.layout, label + "/1axis_w");
+    };
+
+    run_packed_case("first_frame", {{0, make_textured_latent(rng, 1, full_h, full_w), 1, full_h, full_w}});
+    run_packed_case("first_and_last", {{0, make_textured_latent(rng, 1, full_h, full_w), 1, full_h, full_w},
+                                       {frames - 1, make_textured_latent(rng, 1, full_h, full_w), 1, full_h, full_w}});
+    run_packed_case("kf_t7", {{0, make_textured_latent(rng, 7, full_h, full_w), 7, full_h, full_w}});
+  }
+
+  const int full_h = 84, full_w = 46, coarse_h = 54, coarse_w = 30;
+  const int ph = full_h / 2, pw = full_w / 2;
+  const int alt_ph = ph - 4, alt_pw = pw - 4;
+  const std::vector<double> row_at = tela::layout::spatial_axis(full_h, full_h, full_w);
+  const std::vector<double> col_at = tela::layout::spatial_axis(full_w, full_h, full_w);
+  const std::vector<double> alt_r = tela::layout::spatial_axis(alt_ph * 2, alt_ph * 2, alt_pw * 2);
+  const std::vector<double> alt_c = tela::layout::spatial_axis(alt_pw * 2, alt_ph * 2, alt_pw * 2);
+  std::vector<Segment> segs;
+  std::vector<double> pos;
+  int cur = 0;
+  segs.push_back({cur, cur + 8, Kind::text, 0, 0, 0, false});
+  for (int i = 0; i < 8; ++i) pos.insert(pos.end(), {double(i), 0.0, 0.0});
+  cur += 8;
+  auto push_seg = [&](Kind k, int t, int sh, int sw, bool sparse, const std::vector<double>& ra,
+                      const std::vector<double>& ca, double t0) {
+    const int n = t * sh * sw;
+    segs.push_back({cur, cur + n, k, t, sh, sw, sparse});
+    for (int f = 0; f < t; ++f)
+      for (int i = 0; i < sh; ++i)
+        for (int j = 0; j < sw; ++j) pos.insert(pos.end(), {t0 + double(f) * 5.0, ra[i], ca[j]});
+    cur += n;
+  };
+  push_seg(Kind::cond, 1, ph, pw, false, row_at, col_at, 100.0);
+  push_seg(Kind::cond, 1, ph, pw, true, row_at, col_at, 105.0);
+  push_seg(Kind::cond, 1, alt_ph, alt_pw, false, alt_r, alt_c, 110.0);
+  push_seg(Kind::ref_img, 1, alt_ph, alt_pw, false, alt_r, alt_c, 20.0);
+  segs.push_back({cur, cur + 4, Kind::audio, 0, 0, 0, false});
+  for (int i = 0; i < 4; ++i) pos.insert(pos.end(), {100.0 + double(i), 0.0, 0.0});
+  cur += 4;
+  push_seg(Kind::video, 2, ph, pw, false, row_at, col_at, 100.0);
+  const tela::layout::Layout mixed = tela::layout::regroup(segs, pos, std::vector<std::uint8_t>(8, 1));
+
+  std::size_t cond_rows = 0;
+  for (const Segment& s : mixed.segments)
+    if (s.kind == Kind::cond || s.kind == Kind::ref_img) cond_rows += std::size_t(s.end - s.begin);
+  const std::vector<float> cv = gaussian(rng, cond_rows * model::video_in);
+
+  const tela::layout::Layout on_l = resize_layout(mixed, coarse_h, coarse_w, 1.0);
+  check::require(on_l.segments[1].h == coarse_h / 2 && on_l.segments[1].w == coarse_w / 2,
+                 "on shrinks target-grid dense cond");
+  check::require(on_l.segments[2].is_sparse && on_l.segments[2].h == ph && on_l.segments[2].w == pw,
+                 "on keeps 100%-kept sparse PCRG cond untouched");
+  check::require(on_l.segments[3].h == alt_ph && on_l.segments[3].w == alt_pw,
+                 "on keeps non-target-grid dense cond untouched");
+  check::require(on_l.segments[4].h == alt_ph && on_l.segments[4].w == alt_pw, "on keeps dense ref_img untouched");
+
+  const std::vector<float> on_cv = shrink_cond_video(mixed, cv, coarse_h, coarse_w, 1.0);
+  const std::size_t seg1_src = std::size_t(mixed.segments[1].end - mixed.segments[1].begin) * model::video_in;
+  const std::size_t seg1_dst = std::size_t(on_l.segments[1].end - on_l.segments[1].begin) * model::video_in;
+  const std::size_t tail_floats = cv.size() - seg1_src;
+  check::require(std::memcmp(on_cv.data() + seg1_dst, cv.data() + seg1_src, tail_floats * sizeof(float)) == 0,
+                 "on keeps sparse PCRG, non-target cond, and ref_img bit-exact");
+
+  const double spd_scale = ref_scale_for_stage(coarse_h, coarse_w, full_h, full_w);
+  const tela::layout::Layout spd_l = resize_layout(mixed, coarse_h, coarse_w, spd_scale);
+  check::require(spd_l.segments[1].h == coarse_h / 2 && spd_l.segments[1].w == coarse_w / 2,
+                 "speed shrinks target-grid dense cond");
+  check::require(spd_l.segments[2].is_sparse && spd_l.segments[2].h == ph && spd_l.segments[2].w == pw,
+                 "speed keeps 100%-kept sparse PCRG cond untouched");
+  check::require(spd_l.segments[3].h == alt_ph && spd_l.segments[3].w == alt_pw,
+                 "speed keeps non-target-grid dense cond untouched");
+  check::require(spd_l.segments[4].h < alt_ph && spd_l.segments[4].w < alt_pw, "speed shrinks dense ref_img");
+  const std::vector<float> spd_cv = shrink_cond_video(mixed, cv, coarse_h, coarse_w, spd_scale);
+  const std::size_t pcrg_n = std::size_t(mixed.segments[2].end - mixed.segments[2].begin) * model::video_in;
+  const std::size_t non_tgt_n = std::size_t(mixed.segments[3].end - mixed.segments[3].begin) * model::video_in;
+  check::require(std::memcmp(spd_cv.data() + seg1_dst, cv.data() + seg1_src, (pcrg_n + non_tgt_n) * sizeof(float)) == 0,
+                 "speed keeps sparse PCRG and non-target cond bit-exact");
+
+  require_throw([&] { (void)resize_layout(mixed, full_h + 2, full_w); }, "exceeds", "upsize h rejected");
+  require_throw([&] { (void)resize_layout(mixed, full_h, full_w + 2); }, "exceeds", "upsize w rejected");
+  require_throw([&] { (void)resize_layout(mixed, 53, 30); }, "2x2 patches", "odd h rejected");
+  require_throw([&] { (void)resize_layout(mixed, 54, 29); }, "2x2 patches", "odd w rejected");
+  require_throw([&] { (void)resize_layout(mixed, 0, 30); }, "2x2 patches", "zero h rejected");
+  require_throw([&] { (void)resize_layout(mixed, 54, -2); }, "2x2 patches", "negative w rejected");
+  for (const double bad_s : {0.0, -0.5, 1.01, std::numeric_limits<double>::quiet_NaN(),
+                             std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity()}) {
+    require_throw([&] { (void)resize_layout(mixed, coarse_h, coarse_w, bad_s); }, "ref_scale", "bad ref_scale in resize_layout");
+    require_throw([&] { (void)shrink_cond_video(mixed, cv, coarse_h, coarse_w, bad_s); }, "ref_scale",
+                  "bad ref_scale in shrink_cond_video");
+  }
+  tela::layout::Layout bad_grid = mixed;
+  bad_grid.segments[1].end -= 1;
+  require_throw([&] { (void)resize_layout(bad_grid, coarse_h, coarse_w); }, "disagrees", "corrupt dense grid rejected");
+  tela::layout::Layout trailing = mixed;
+  trailing.segments.push_back({mixed.rows, mixed.rows + 2, Kind::audio, 0, 0, 0, false});
+  require_throw([&] { (void)resize_layout(trailing, coarse_h, coarse_w); }, "trailing", "non-trailing video rejected");
+  require_throw([&] { (void)shrink_cond_video(mixed, std::span<const float>(cv.data(), cv.size() - 1), coarse_h, coarse_w); },
+                "mismatch", "truncated cond_video rejected");
+}
+
+void test_cfg_uncond_and_no_kf_request_guards() {
+  using tela::layout::Kind;
+  std::mt19937_64 rng(777);
+  tela_inputs in{};
+  in.height = 16 * model::latent_pixels;
+  in.width = 24 * model::latent_pixels;
+  in.frames = 10;
+  in.seed = 7;
+  in.prompt = "cfg guard";
+  tela::engine::PackSettings ps;
+  ps.knots = {1.f, 0.75f, 0.5f, 0.25f, 0.f};
+  ps.audio_mode = tela::engine::AudioMode::generate;
+  tela::engine::Encoded enc;
+  enc.prompt.tags.assign(16, 1);
+  enc.prompt.states.assign(std::size_t(16) * model::text_dim, __nv_bfloat16(0.f));
+  enc.keyframes = {{0, make_textured_latent(rng, 1, 16, 24), 1, 16, 24}};
+  model::Request base = tela::engine::pack(enc, in, ps);
+  base.spectral = Config{.mode = Mode::online};
+  base.cfg_scale = 3.0f;
+  tela::engine::Prompt neg;
+  neg.tags.assign(10, 1);
+  neg.states.assign(std::size_t(10) * model::text_dim, __nv_bfloat16(0.f));
+  base.text_uncond = neg.states;
+  base.layout_uncond = tela::engine::build_uncond_layout(base.layout, neg);
+  check_request(base);
+
+  const auto expect_bad = [&](const char* part, const char* what, auto&& mutate) {
+    model::Request r = base;
+    mutate(r);
+    require_throw([&] { check_request(r); }, part, what);
+  };
+  expect_bad("keyframe-until", "layout_no_kf", [](model::Request& r) { r.layout_no_kf.rows = 8; });
+  expect_bad("keyframe-until", "layout_uncond_no_kf", [](model::Request& r) { r.layout_uncond_no_kf.rows = 8; });
+  expect_bad("keyframe-until", "keyframe_until", [](model::Request& r) { r.keyframe_until = 0.2f; });
+  expect_bad("keyframe-until", "cond_video_no_kf_rows", [](model::Request& r) { r.cond_video_no_kf_rows = 4; });
+  expect_bad("keyframe-until", "cond_audio_no_kf_rows", [](model::Request& r) { r.cond_audio_no_kf_rows = 4; });
+
+  expect_bad("cond_video", "truncated cond_video", [](model::Request& r) { r.cond_video.pop_back(); });
+  expect_bad("cond_video", "extra cond_video", [](model::Request& r) { r.cond_video.push_back(0.f); });
+  expect_bad("layout_uncond", "mismatched uncond cond grid", [](model::Request& r) { r.layout_uncond.segments[1].w -= 1; });
+  expect_bad("layout_uncond", "mismatched uncond cond kind",
+             [](model::Request& r) { r.layout_uncond.segments[1].kind = Kind::ref_img; });
+  expect_bad("layout_uncond", "mismatched uncond cond sparsity",
+             [](model::Request& r) { r.layout_uncond.segments[1].is_sparse = true; });
+  expect_bad("layout_uncond", "mismatched uncond video grid",
+             [](model::Request& r) { r.layout_uncond.segments.back().h -= 1; });
+  expect_bad("layout_uncond", "missing uncond video segment",
+             [](model::Request& r) { r.layout_uncond.segments.pop_back(); });
+}
+
+void test_validate_config_and_sigmas() {
+  validate_config(Config{.mode = Mode::off, .delta = -99.f, .min_scale = 99.f, .schedule_spec = "garbage"});
+  validate_config(Config{.mode = Mode::online, .delta = k_max_delta, .min_scale = 0.f});
+  validate_config(Config{.mode = Mode::online, .delta = std::nextafter(0.f, 1.f), .min_scale = -0.0f});
+  validate_config(Config{.mode = Mode::online, .delta = 0.01f, .min_scale = 1.f});
+  validate_config(Config{.mode = Mode::fixed, .schedule_spec = "0.65@0,1.0@2"});
+
+  require_throw([] { validate_config(Config{.mode = static_cast<Mode>(99)}); }, "unknown", "unknown enum");
+  for (const float bad_d : {0.f, -0.0f, -0.01f, std::nextafter(k_max_delta, 1.f), 0.8f,
+                            std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity(),
+                            std::numeric_limits<float>::quiet_NaN()}) {
+    require_throw([bad_d] { validate_config(Config{.mode = Mode::online, .delta = bad_d}); }, "0.25",
+                  "invalid delta rejected");
+  }
+  const std::string msg = check::error_of([] { validate_config(Config{.mode = Mode::online, .delta = 0.8f}); });
+  check::require(msg.find("on:0.01:") != std::string::npos && msg.find("0.8@0,1.0@2") != std::string::npos,
+                 "delta error gives actionable min_scale and schedule hints");
+
+  for (const float bad_ms : {-std::nextafter(0.f, 1.f), std::nextafter(1.f, 2.f),
+                             std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity(),
+                             std::numeric_limits<float>::quiet_NaN()}) {
+    require_throw([bad_ms] { validate_config(Config{.mode = Mode::online, .delta = 0.01f, .min_scale = bad_ms}); },
+                  "min_scale", "invalid min_scale rejected");
+  }
+  require_throw([] { validate_config(Config{.mode = Mode::online, .delta = 0.01f, .schedule_spec = "0.65@0,1.0@2"}); },
+                "schedule", "online mode with schedule_spec rejected");
+
+  const std::vector<float> ok_s = {1.f, 0.5f, 0.f};
+  validate_sigmas(ok_s);
+  const std::vector<float> eps_top = {1.f + 5e-7f, 0.5f, 0.f};
+  validate_sigmas(eps_top);
+  const std::vector<float> min_top = {0.999f, 0.f};
+  validate_sigmas(min_top);
+
+  const float nan_f = std::numeric_limits<float>::quiet_NaN();
+  const float inf_f = std::numeric_limits<float>::infinity();
+  require_throw([] { validate_sigmas(std::vector<float>{}); }, "denoise step", "empty sigmas");
+  require_throw([] { validate_sigmas(std::vector<float>{1.f}); }, "denoise step", "1-element sigmas");
+  require_throw([nan_f] { validate_sigmas(std::vector<float>{nan_f, 0.5f, 0.f}); }, "finite", "NaN at idx 0");
+  require_throw([nan_f] { validate_sigmas(std::vector<float>{1.f, nan_f, 0.f}); }, "finite", "NaN in middle");
+  require_throw([inf_f] { validate_sigmas(std::vector<float>{inf_f, 0.5f, 0.f}); }, "finite", "+Inf sigma");
+  require_throw([inf_f] { validate_sigmas(std::vector<float>{1.f, 0.5f, -inf_f}); }, "finite", "-Inf sigma");
+  require_throw([] { validate_sigmas(std::vector<float>{1.f, 0.5f, 0.5f, 0.f}); }, "decrease", "duplicate sigma");
+  require_throw([] { validate_sigmas(std::vector<float>{1.f, 0.4f, 0.6f, 0.f}); }, "decrease", "non-decreasing sigma");
+  require_throw([] { validate_sigmas(std::vector<float>{1.f, 0.5f, -1e-5f}); }, "non-negative", "negative tail sigma");
+  require_throw([] { validate_sigmas(std::vector<float>{1.001f, 0.5f, 0.f}); }, "at most 1", "sigma > 1");
+  require_throw([] { validate_sigmas(std::vector<float>{0.998f, 0.5f, 0.f}); }, "pure-noise", "sigma < min_start_sigma");
+}
+
+void test_lcm_tail_and_short_schedules() {
+  const std::pair<int, int> full{84, 46};
+  const Sampler allowed[] = {Sampler::lcm, Sampler::euler, Sampler::piflow, Sampler::res_multistep, Sampler::dpmpp_2m};
+  const Sampler rejected[] = {Sampler::res_2s, Sampler::euler_ancestral, Sampler::er_sde, Sampler::dpmpp_2m_sde,
+                              Sampler::dpmpp_3m_sde};
+
+  for (int steps = 1; steps <= 6; ++steps) {
+    std::vector<float> sigmas(std::size_t(steps) + 1);
+    for (int i = 0; i <= steps; ++i) sigmas[std::size_t(i)] = 1.f - float(i) / float(steps);
+    for (const Sampler s : allowed) {
+      const RunPlan plan = make_run_plan(online_request(s, sigmas, full.first, full.second, 4));
+      check::require(plan.forced_full_step >= 0 && plan.forced_full_step <= std::max(0, steps - 1),
+                     "forced_full_step in bounds");
+      const auto sizes = trajectory(online_request(s, sigmas, full.first, full.second, 4));
+      check::require(int(sizes.size()) == steps && sizes.back() == full, "trajectory ends at full");
+      if (s == Sampler::lcm && steps >= 2)
+        check::require(sizes[std::size_t(steps - 2)] == full && sizes[std::size_t(steps - 1)] == full,
+                       "online LCM guarantees >= 2 full-res steps for steps=" + std::to_string(steps));
+    }
+    for (const Sampler s : rejected) {
+      require_throw([&] { (void)make_run_plan(online_request(s, sigmas, full.first, full.second, 4)); },
+                    "single-stage sampler", "rejected sampler for steps=" + std::to_string(steps));
+    }
+  }
+
+  for (const std::vector<float>& s2 : {std::vector<float>{1.f, 0.5f, 0.f}, std::vector<float>{1.f, 0.8f, 0.f}}) {
+    const RunPlan p = make_run_plan(online_request(Sampler::lcm, s2, full.first, full.second, 4));
+    check::require(p.forced_full_step == 0 && initial_size(p) == full, "2-step online LCM runs 0 coarse steps");
+  }
+
+  const RunPlan p3 = make_run_plan(online_request(Sampler::lcm, {1.f, 0.95f, 0.85f, 0.f}, full.first, full.second, 4));
+  check::require(p3.forced_full_step == 1, "3-step high-sigma LCM forces full at step 1");
+  const auto t3 = trajectory(online_request(Sampler::lcm, {1.f, 0.95f, 0.85f, 0.f}, full.first, full.second, 4));
+  check::require(t3[0] != full && t3[1] == full && t3[2] == full, "3-step high-sigma LCM gets >= 2 full steps");
+
+  const std::vector<float> lcm6 = {1.0f, 0.9730f, 0.9231f, 0.8000f, 0.5714f, 0.3333f, 0.0f};
+  const double coarse_area = (54.0 * 30.0) / (84.0 * 46.0);
+  const RingStats low_1e4 = law_stats(46, 0.5, 1e-4, coarse_area, false);
+  const RingStats low_005 = law_stats(46, 0.5, 0.05, coarse_area, false);
+  RingStats all_neg = low_005;
+  for (double& c : all_neg.cross_re) c = -std::abs(c);
+  const std::array<const RingStats*, 4> adv_stats = {&low_1e4, &low_005, &all_neg, nullptr};
+  for (const float delta : {0.005f, 0.01f, 0.05f, 0.1f, 0.2f, 0.25f}) {
+    model::Request req = online_request(Sampler::lcm, lcm6, full.first, full.second, 4);
+    req.spectral.delta = delta;
+    const RunPlan plan = make_run_plan(req);
+    check::require(plan.forced_full_step == 4, "6-step LCM forces full at step 4");
+    for (const RingStats* adv : adv_stats) {
+      std::vector<std::pair<int, int>> sizes{initial_size(plan)};
+      for (int step = 0; step + 1 < plan.steps; ++step)
+        sizes.push_back(next_size(plan, step, plan.sigmas[std::size_t(step)], sizes.back().first, sizes.back().second, adv));
+      check::require(sizes[4] == full && sizes[5] == full,
+                     "6-step LCM keeps >= 2 full-res tail steps under adversarial RingStats & delta=" +
+                         std::to_string(delta));
+    }
+  }
+
+  std::vector<float> lin10(11);
+  for (int i = 0; i <= 10; ++i) lin10[std::size_t(i)] = 1.f - float(i) / 10.f;
+  model::Request req10 = online_request(Sampler::lcm, lin10, full.first, full.second, 4);
+  req10.spectral.delta = 0.25f;
+  const RunPlan plan10 = make_run_plan(req10);
+  check::require(plan10.forced_full_step == 5, "10-step linear LCM forces full when sigma <= 0.5 (step 5)");
+  const auto t10 = trajectory(req10);
+  for (int s = 5; s < 10; ++s)
+    check::require(t10[std::size_t(s)] == full, "10-step linear LCM snaps full at t_next <= 0.5");
+
+  std::vector<float> lin30(31);
+  for (int i = 0; i <= 30; ++i) lin30[std::size_t(i)] = 1.f - float(i) / 30.f;
+  const RunPlan plan_euler = make_run_plan(online_request(Sampler::euler, lin30, full.first, full.second, 4));
+  check::require(plan_euler.forced_full_step == 29, "30-step euler forced_full_step remains steps - 1");
+
+  model::Request fixed_lcm = valid_request();
+  fixed_lcm.sampler = Sampler::lcm;
+  fixed_lcm.sigmas = lcm6;
+  fixed_lcm.video_h = full.first, fixed_lcm.video_w = full.second;
+  fixed_lcm.spectral.schedule_spec = "54x30@0,84x46@5";
+  const RunPlan plan_fixed = make_run_plan(fixed_lcm);
+  check::require(plan_fixed.forced_full_step == 5 && next_size(plan_fixed, 3, 0.8f, 54, 30, nullptr) == std::pair(54, 30) &&
+                     next_size(plan_fixed, 4, 0.5714f, 54, 30, nullptr) == full,
+                 "Mode::fixed honors explicit user schedule even on Sampler::lcm");
+
+  require_throw([&] { (void)next_size(plan_fixed, -1, 1.f, 54, 30, nullptr); }, "invalid", "negative step rejected");
+  RunPlan bad_plan = plan_fixed;
+  bad_plan.steps += 1;
+  require_throw([&] { (void)next_size(bad_plan, 0, 1.f, 54, 30, nullptr); }, "invalid",
+                "mismatched plan.steps vs sigmas rejected");
 }
 
 void test_spark_cold_workspace_layout() {
@@ -737,6 +1202,10 @@ int main() {
     test_fixed_plan();
     test_dct_shrink_invariants();
     test_spectral_speed_refs();
+    test_pack_target_grid_cond_resize();
+    test_cfg_uncond_and_no_kf_request_guards();
+    test_validate_config_and_sigmas();
+    test_lcm_tail_and_short_schedules();
     test_spark_cold_workspace_layout();
   });
 }

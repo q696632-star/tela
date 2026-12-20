@@ -1194,49 +1194,85 @@ TEST_NOINLINE void test_spectral_trace() {
                           "spectral=speed:0.65@1,1.0@2", "spectral=speed:31x52@0,46x80@2", "spectral=speed:garbage", "spectral=off:speed",
                           "spectral=fixed", "spectral=fixed:", "spectral=fixed:0.65@0,1.0@2", "spectral=onx", "spectral=0.65@0,1.0@2"})
     expect_rejected(bad, "spectral");
-  for (const char* bad : {"spectral=on:0", "spectral=on:1", "spectral=on:-0.1", "spectral=on:nan", "spectral=on:abc"})
+  for (const char* bad : {"spectral=on:0", "spectral=on:0.2501", "spectral=on:0.5", "spectral=on:0.8", "spectral=on:1",
+                          "spectral=on:-0.1", "spectral=on:nan", "spectral=on:inf", "spectral=on:-inf", "spectral=on:abc",
+                          "spectral=speed:0", "spectral=speed:0.2501", "spectral=speed:0.5", "spectral=speed:0.8",
+                          "spectral=speed:1", "spectral=speed:-0.1", "spectral=speed:nan", "spectral=speed:inf",
+                          "spectral=speed:-inf", "spectral=speed:abc"})
     expect_rejected(bad, "spectral");
-  for (const char* bad : {"spectral=on:0.01:-0.1", "spectral=on:0.01:1.5", "spectral=on:0.01:nan", "spectral=on:0.01:x"})
+  for (const char* bad : {"spectral=on:0.01:-0.1", "spectral=on:0.01:1.5", "spectral=on:0.01:nan", "spectral=on:0.01:inf",
+                          "spectral=on:0.01:-inf", "spectral=on:0.01:x", "spectral=speed:0.01:-0.1",
+                          "spectral=speed:0.01:1.5", "spectral=speed:0.01:nan", "spectral=speed:0.01:inf",
+                          "spectral=speed:0.01:-inf", "spectral=speed:0.01:x"})
     expect_rejected(bad, "spectral");
+  const std::string delta_hint = check::error_of([] { (void)engine::parse(std::vector<std::string_view>{"spectral=on:0.8"}); });
+  require(delta_hint.find("0.25") != std::string::npos && delta_hint.find("on:0.01:") != std::string::npos &&
+              delta_hint.find("0.8@0,1.0@2") != std::string::npos,
+          "spectral=on:0.8 gives an actionable message pointing to min_scale and fixed schedule syntax");
+  require(parse({"spectral=on:0.25"}).spectral.delta == 0.25f &&
+              parse({"spectral=speed:0.25:0.8"}).spectral.delta == 0.25f &&
+              parse({"spectral=speed:0.25:0.8"}).spectral.min_scale == 0.8f,
+          "delta=0.25 boundary is accepted for on and speed");
 
   const auto checked = [](std::vector<std::string_view> pairs) {
     return check::error_of([&] { model::check_spectral(parse(std::move(pairs))); });
   };
   require(checked({}).empty() && checked({"spectral=on"}).empty() && checked({"spectral=on:0.65@0,1.0@2"}).empty() &&
               checked({"spectral=speed"}).empty() && checked({"spectral=speed:0.65@0,1.0@2"}).empty() &&
-              checked({"spectral=on:0.02:0.5"}).empty(),
+              checked({"spectral=on:0.02:0.5"}).empty() && checked({"spectral=speed:0.25:0.8"}).empty(),
           "off, on, on:<schedule>, speed, and speed:<schedule> pass the spectral check");
-  require(checked({"spectral=speed", "window-frames=17"}).find("window-frames") != std::string::npos,
-          "spectral=speed enforces the same conflicts as spectral=on");
-  require(checked({"spectral=on:0.65@0,1.0@2"}).empty(), "on with a schedule passes");
-  require(checked({"spectral=on", "window-frames=17"}).find("window-frames") != std::string::npos, "spectral + windowed is rejected");
-  require(checked({"spectral=on", "dub=clip.mp4"}).find("dub") != std::string::npos, "spectral + dub is rejected");
-  require(checked({"spectral=on", "extend=clip.mp4"}).find("extend") != std::string::npos, "spectral + extend is rejected");
-  require(checked({"spectral=on", "guidance=zero-star", "cfg=3"}).find("guidance") != std::string::npos, "spectral + guidance stages is rejected");
-  require(checked({"spectral=on", "slg=7,8,9"}).find("--slg") != std::string::npos, "spectral + slg is rejected");
-  require(checked({"spectral=on", "remake=on"}).find("remake") != std::string::npos, "spectral + remake is rejected");
-  require(checked({"spectral=on", "diff-diffusion=on"}).find("diff-diffusion") != std::string::npos, "spectral + diff-diffusion on is rejected");
-  require(checked({"spectral=on", "diff-diffusion=auto"}).empty() && checked({"spectral=on", "diff-diffusion=off"}).empty(),
-          "spectral allows diff-diffusion auto and off");
-  require(checked({"spectral=on", "canvas=c.png"}).find("canvas") != std::string::npos, "spectral + canvas is rejected");
-  require(checked({"spectral=on", "mask=m.png"}).find("mask") != std::string::npos, "spectral + mask is rejected");
-  require(checked({"spectral=on", "facefix=on"}).find("facefix") != std::string::npos, "spectral + facefix is rejected");
-  require(checked({"spectral=on", "resume-step=1"}).find("resume-step") != std::string::npos, "spectral + resume-step is rejected");
-  require(checked({"spectral=on", "stop-after-step=2"}).find("stop-after-step") != std::string::npos, "spectral + stop-after-step is rejected");
-  for (const char* sampler : {"res_2s", "euler_ancestral", "er_sde", "dpmpp_2m_sde", "dpmpp_3m_sde"})
-    require(checked({"spectral=on", std::string("sampler=") + sampler}).find("single-stage sampler") != std::string::npos,
-            std::string("spectral + ") + sampler + " is rejected upfront");
-  require(checked({"spectral=on", "controlnet=union.safetensors", "control=depth.mp4"}).find("controlnet") != std::string::npos,
-          "spectral + controlnet is rejected");
-  require(checked({"spectral=on", "latent-upscaler=up.safetensors"}).find("latent-upscaler") != std::string::npos,
-          "spectral + latent-upscaler is rejected");
-  require(checked({"spectral=on", "keyframe-until=0.5"}).find("keyframe-until") != std::string::npos, "spectral + keyframe-until > 0 is rejected");
-  require(checked({"spectral=on", "denoise=0.6"}).find("denoise") != std::string::npos, "spectral + denoise < 1 is rejected");
-  require(checked({"spectral=on", "keyframe-until=0", "denoise=1"}).empty(), "spectral allows keyframe-until=0 and denoise=1");
-  require(checked({"spectral=on", "sampler=lcm"}).empty() && checked({"spectral=on", "sampler=euler"}).empty() &&
-              checked({"spectral=on", "sampler=res_multistep"}).empty(),
-          "spectral allows single-stage samplers");
-  require(checked({"window-frames=17", "remake=on", "canvas=c.png"}).empty(), "the spectral conflicts apply only when spectral is on");
+  for (const char* mode : {"spectral=on", "spectral=speed"}) {
+    require(checked({mode, "window-frames=17"}).find("window-frames") != std::string::npos,
+            std::string(mode) + " + windowed is rejected");
+    require(checked({mode, "dub=clip.mp4"}).find("dub") != std::string::npos, std::string(mode) + " + dub is rejected");
+    require(checked({mode, "extend=clip.mp4"}).find("extend") != std::string::npos,
+            std::string(mode) + " + extend is rejected");
+    require(checked({mode, "guidance=zero-star", "cfg=3"}).find("guidance") != std::string::npos,
+            std::string(mode) + " + guidance stages is rejected");
+    require(checked({mode, "slg=7,8,9"}).find("--slg") != std::string::npos, std::string(mode) + " + slg is rejected");
+    require(checked({mode, "remake=on"}).find("remake") != std::string::npos, std::string(mode) + " + remake is rejected");
+    require(checked({mode, "diff-diffusion=on"}).find("diff-diffusion") != std::string::npos,
+            std::string(mode) + " + diff-diffusion on is rejected");
+    require(checked({mode, "diff-diffusion=auto"}).empty() && checked({mode, "diff-diffusion=off"}).empty(),
+            std::string(mode) + " allows diff-diffusion auto and off");
+    require(checked({mode, "canvas=c.png"}).find("canvas") != std::string::npos,
+            std::string(mode) + " + canvas is rejected");
+    require(checked({mode, "mask=m.png"}).find("mask") != std::string::npos, std::string(mode) + " + mask is rejected");
+    require(checked({mode, "facefix=on"}).find("facefix") != std::string::npos,
+            std::string(mode) + " + facefix is rejected");
+    require(checked({mode, "resume-step=1"}).find("resume-step") != std::string::npos,
+            std::string(mode) + " + resume-step is rejected");
+    require(checked({mode, "stop-after-step=2"}).find("stop-after-step") != std::string::npos,
+            std::string(mode) + " + stop-after-step is rejected");
+    for (const char* sampler : {"res_2s", "euler_ancestral", "er_sde", "dpmpp_2m_sde", "dpmpp_3m_sde"})
+      require(checked({mode, std::string("sampler=") + sampler}).find("single-stage sampler") != std::string::npos,
+              std::string(mode) + " + " + sampler + " is rejected upfront");
+    require(checked({mode, "controlnet=union.safetensors", "control=depth.mp4"}).find("controlnet") != std::string::npos,
+            std::string(mode) + " + controlnet is rejected");
+    require(checked({mode, "latent-upscaler=up.safetensors"}).find("latent-upscaler") != std::string::npos,
+            std::string(mode) + " + latent-upscaler is rejected");
+    require(checked({mode, "keyframe-until=0.5"}).find("keyframe-until") != std::string::npos,
+            std::string(mode) + " + keyframe-until > 0 is rejected");
+    require(checked({mode, "denoise=0.6"}).find("denoise") != std::string::npos,
+            std::string(mode) + " + denoise < 1 is rejected");
+    require(checked({mode, "keyframe-until=0", "denoise=1"}).empty(),
+            std::string(mode) + " allows keyframe-until=0 and denoise=1");
+    require(checked({mode, "sampler=lcm"}).empty() && checked({mode, "sampler=euler"}).empty() &&
+                checked({mode, "sampler=res_multistep"}).empty(),
+            std::string(mode) + " allows single-stage samplers");
+  }
+  require(checked({"window-frames=17", "remake=on", "canvas=c.png"}).empty(),
+          "the spectral conflicts apply only when spectral is on");
+  {
+    model::Options bad_cfg;
+    bad_cfg.spectral.mode = spec::Mode::online;
+    bad_cfg.spectral.delta = 0.8f;
+    require(check::error_of([&] { model::check_spectral(bad_cfg); }).find("0.25") != std::string::npos,
+            "check_spectral enforces SSOT validate_config on programmatic Options");
+    bad_cfg.spectral.mode = static_cast<spec::Mode>(99);
+    require(check::error_of([&] { model::check_spectral(bad_cfg); }).find("unknown") != std::string::npos,
+            "check_spectral rejects unknown spectral mode enum");
+  }
 
   model::Options a, b;
   b.spectral.mode = spec::Mode::online, b.spectral.delta = 0.05f;

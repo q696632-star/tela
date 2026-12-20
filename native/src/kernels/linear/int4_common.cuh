@@ -397,8 +397,11 @@ __device__ __forceinline__ std::uint32_t pack_s8x4(const std::int32_t (&v)[8], i
 
 // __noinline__: 这个模拟体在内核里被展开很多次，内联会让 int4 内核的编译时间
 // 和代码体积爆炸（int4 路径在 V100 上没有硬件可用，慢一点无所谓）。
-__device__ __noinline__ void mma_s4_m16n8k64_sm70(std::int32_t (&d)[4], const std::uint32_t (&a)[4],
-                                                    std::uint32_t b0, std::uint32_t b1, bool accumulate) {
+// `inline`: this lives in a header, so without it every translation unit that
+// includes it emits a strong definition and the link fails with "multiple
+// definition" (e.g. the tela_w4a4 target compiles four of them).
+__device__ __noinline__ inline void mma_s4_m16n8k64_sm70(std::int32_t (&d)[4], const std::uint32_t (&a)[4],
+                                                           std::uint32_t b0, std::uint32_t b1, bool accumulate) {
   const int lane = tela::kernels::sm70_lane_id();
   const int g = lane >> 2;
   const int tig = lane & 3;

@@ -226,6 +226,11 @@ engine::CodecPaths make_codec_paths(const Options& opts, bool refmod_only = fals
 
 gpu::Profile pick_profile(const gpu::Facts& facts, const Options& options);
 
+// PR5: applies the resolved VAE decoder attention backend to the VAE module and
+// reports the fallback instead of silently using it (sm_70 / Volta has no FP8
+// tensor core, so the decoder runs the INT8 quantized kernel there).
+void apply_vae_backend(const gpu::Profile& profile);
+
 const char* quant_label(const gpu::Precision& p) noexcept;
 std::filesystem::path resolve_adapter_overlay(const Options& options);
 bool needs_weight_reload(bool is_ready, const Options& cur, const Options& next, const gpu::Precision& cur_precision,

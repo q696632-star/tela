@@ -1140,4 +1140,26 @@ gpu::Profile pick_profile(const gpu::Facts& facts, const Options& options) {
   return gpu::pick(facts, overrides);
 }
 
+void apply_vae_backend(const gpu::Profile& profile) {
+  switch (profile.vae) {
+    case gpu::VaePath::fp8:
+      vae::set_dec_attn_backend(vae::DecAttnBackend::fp8);
+      break;
+    case gpu::VaePath::int8:
+      vae::set_dec_attn_backend(vae::DecAttnBackend::int8);
+      break;
+    case gpu::VaePath::auto_:
+      vae::set_dec_attn_backend(vae::DecAttnBackend::auto_);
+      break;
+  }
+  if (profile.vae == gpu::VaePath::int8 && !profile.facts.has_fp8) {
+    log("vae_attn",
+        std::format("compute capability {}.{} has no FP8 tensor core (needs 8.9 / Ada, 9.0 / Hopper or newer): "
+                    "the VAE decoder attention runs the INT8 quantized kernel - on sm_70 the tensor core mma is "
+                    "emulated with dp4a, which keeps the result exact",
+                    profile.facts.cc / 10, profile.facts.cc % 10));
+  }
+  log("vae_attn", std::format("decoder attention backend={}", vae::dec_attn_backend_name()));
+}
+
 }

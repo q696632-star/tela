@@ -1,4 +1,5 @@
 #include "models/h3/kernels/video_vae_common.cuh"
+#include "models/h3/video_vae.h"
 #include "kernels/attn/common/ptx.cuh"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/pdl.cuh"
@@ -7,11 +8,32 @@
 #include "core/math.h"
 
 #include <cstddef>
+#include <stdexcept>
 
 namespace tela::vae {
 namespace {
 
 namespace ptx = tela::attn::ptx;
+
+// PR5: the decoder attention backend is a process-wide setting (set once at
+// engine setup, see tela::gpu::VaePath). `auto_` resolves per device.
+DecAttnBackend g_dec_attn_backend = DecAttnBackend::auto_;
+
+// Resolves the backend and refuses the impossible combination loudly: the FP8
+// e4m3 kernel needs an FP8 tensor core, which sm_70 (Volta V100) does not
+// have. Without this check the kernel would trap inside the device code.
+bool dec_attn_use_fp8() {
+  if (g_dec_attn_backend == DecAttnBackend::int8) return false;
+  if (g_dec_attn_backend == DecAttnBackend::fp8) {
+    if (!ptx::device_has_fp8())
+      throw std::runtime_error(
+          "vae: the FP8 e4m3 decoder attention was requested, but this device has no FP8 tensor core "
+          "(compute capability 8.9 / Ada, 9.0 / Hopper or 10.x / Blackwell required). "
+          "Use --quant vae=int8 (the default on sm_70 / Volta) instead.");
+    return true;
+  }
+  return ptx::device_has_fp8();
+}
 
 constexpr int k_attn_tile = 64;
 constexpr float k_log2_e = 1.4426950408889634f;
@@ -553,6 +575,16 @@ void launch_dec_attend(const __nv_bfloat16* qkv, const float2* rope, int B, int 
 
 }
 
+void set_dec_attn_backend(DecAttnBackend backend) noexcept { g_dec_attn_backend = backend; }
+
+DecAttnBackend dec_attn_backend() noexcept { return g_dec_attn_backend; }
+
+const char* dec_attn_backend_name() {
+  if (g_dec_attn_backend == DecAttnBackend::int8) return "int8";
+  if (g_dec_attn_backend == DecAttnBackend::fp8) return "fp8";
+  return ptx::device_has_fp8() ? "fp8" : "int8";
+}
+
 std::size_t dec_attn_workspace_bytes(int B, int S) {
   const int num_tiles = div_up(S, k_attn_tile), s_pad = num_tiles * k_attn_tile;
   const std::size_t bh = std::size_t(B) * k_dec_heads;
@@ -564,7 +596,7 @@ std::size_t dec_attn_workspace_bytes(int B, int S) {
 
 void launch_dec_attend_quant(const __nv_bfloat16* qkv, const float2* rope, int B, int S, void* workspace,
                              std::uint8_t* q_out, __half* s_out, int s_out_stride, cudaStream_t stream) {
-  if (ptx::device_has_fp8())
+  if (dec_attn_use_fp8())
     launch_dec_attend<true, false>(qkv, rope, B, S, workspace, q_out, s_out, s_out_stride, nullptr, stream);
   else
     launch_dec_attend<false, false>(qkv, rope, B, S, workspace, q_out, s_out, s_out_stride, nullptr, stream);
@@ -572,7 +604,7 @@ void launch_dec_attend_quant(const __nv_bfloat16* qkv, const float2* rope, int B
 
 void launch_dec_attend_bf16(const __nv_bfloat16* qkv, const float2* rope, int B, int S, void* workspace,
                             __nv_bfloat16* out, cudaStream_t stream) {
-  if (ptx::device_has_fp8())
+  if (dec_attn_use_fp8())
     launch_dec_attend<true, true>(qkv, rope, B, S, workspace, nullptr, nullptr, 0, out, stream);
   else
     launch_dec_attend<false, true>(qkv, rope, B, S, workspace, nullptr, nullptr, 0, out, stream);

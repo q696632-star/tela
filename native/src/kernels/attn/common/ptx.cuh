@@ -58,6 +58,10 @@ __device__ __forceinline__ void mma_u8s8(int (&d)[4], const std::uint32_t (&a)[4
   asm("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
       : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#elif !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 750
+  // Volta: no INT8 tensor core at all (m8n8k16 is sm_75+). dp4a emulation with
+  // the unsigned-A correction; exact, so the result matches the hardware mma.
+  tela::kernels::mma_m16n8k32_u8s8_sm70(d, a, b0, b1);
 #else
   asm("mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
       : "+r"(d[0]), "+r"(d[1])
@@ -80,6 +84,11 @@ __device__ __forceinline__ void mma_u8s8_sat(std::int32_t (&d)[4], const std::ui
   asm("mma.sync.aligned.m16n8k32.row.col.satfinite.s32.u8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
       : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#elif !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 750
+  // Volta: dp4a emulation + the satfinite clamp the Turing instruction applies.
+  tela::kernels::mma_m16n8k32_u8s8_sm70(d, a, b0, b1);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) d[i] = max(-2147483647 - 1, min(2147483647, d[i]));
 #else
   asm("mma.sync.aligned.m8n8k16.row.col.satfinite.s32.u8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
       : "+r"(d[0]), "+r"(d[1])
@@ -106,6 +115,10 @@ __device__ __forceinline__ void mma_f16_f16(std::uint32_t (&d)[2], const std::ui
   asm("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
       : "+r"(d[0]), "+r"(d[1])
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#elif !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 750
+  // Volta: neither m16n8k16 nor m16n8k8 exist (both are sm_75+). FFMA
+  // emulation with an fp32 accumulator, rounded to fp16 once per mma.
+  tela::kernels::mma_m16n8k16_f16acc_sm70(d, a, b0, b1);
 #else
   asm("mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};"
       : "+r"(d[0]), "+r"(d[1])
@@ -141,7 +154,21 @@ __device__ __forceinline__ float ex2(float x) {
   return y;
 }
 
+// cvt.pack.sat.u8.s32.b32 needs sm_72; on Volta the packing is done by hand.
+//
+// ISA semantics (PTX ISA 9.7.10.25): the instruction converts a and b to u8
+// with saturation and packs them into d as d[7:0] = b, d[15:8] = a, while
+// d[23:16] / d[31:24] come from the two low bytes of c. The two-step call
+// above therefore ends up with the natural byte order a,b,c,d (low byte first)
+// - that is what the emulation below reproduces.
+__device__ __forceinline__ std::uint32_t sat_u8(float v) {
+  // cvt.rni.s32.f32 semantics: round to nearest even, saturate to s32, NaN -> 0.
+  const int q = __float2int_rn(v);
+  return static_cast<std::uint32_t>(max(0, min(255, q)));
+}
+
 __device__ __forceinline__ std::uint32_t pack_u8(float a, float b, float c, float d) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 720
   std::uint32_t qa, qb, qc, qd, hi, packed;
   asm("cvt.rni.s32.f32 %0, %1;" : "=r"(qa) : "f"(a));
   asm("cvt.rni.s32.f32 %0, %1;" : "=r"(qb) : "f"(b));
@@ -150,6 +177,10 @@ __device__ __forceinline__ std::uint32_t pack_u8(float a, float b, float c, floa
   asm("cvt.pack.sat.u8.s32.b32 %0, %1, %2, 0;" : "=r"(hi) : "r"(qd), "r"(qc));
   asm("cvt.pack.sat.u8.s32.b32 %0, %1, %2, %3;" : "=r"(packed) : "r"(qb), "r"(qa), "r"(hi));
   return packed;
+#else
+  const std::uint32_t qa = sat_u8(a), qb = sat_u8(b), qc = sat_u8(c), qd = sat_u8(d);
+  return qa | (qb << 8) | (qc << 16) | (qd << 24);
+#endif
 }
 
 __device__ __forceinline__ std::uint32_t pack_f16(float lo, float hi) {

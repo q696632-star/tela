@@ -12,6 +12,7 @@ namespace {
 std::string_view label(linear::Format format) { return parse::name_of(linear::format_names, format); }
 std::string_view label(linear::Path path) { return parse::name_of(linear::path_names, path); }
 std::string_view label(attn::Path path) { return parse::name_of(attn::path_names, path); }
+std::string_view label(VaePath path) { return parse::name_of(vae_path_names, path); }
 
 std::string cc_label(int cc) { return std::to_string(cc / 10) + "." + std::to_string(cc % 10); }
 
@@ -35,6 +36,16 @@ T choose(const char* key, const std::optional<T>& override_, T fallback, const F
                                  "=fp16 requires a Volta V100 (compute capability 7.0) build with the sm_70 attention "
                                  "backend (detected " +
                                  cc_label(facts.cc) + ")");
+      }
+    }
+    if constexpr (std::is_same_v<T, VaePath>) {
+      if (*override_ == VaePath::fp8) {
+        throw std::runtime_error(std::string(key) +
+                                 "=fp8 requires an FP8 tensor core (compute capability 8.9 / Ada, 9.0 / Hopper or "
+                                 "10.x / Blackwell; detected " +
+                                 cc_label(facts.cc) +
+                                 ") - sm_70 (Volta V100) has no FP8 support; use --quant vae=int8 (the default on "
+                                 "sm_70) or --quant vae=auto");
       }
     }
     throw std::runtime_error(std::string(key) + "=" + std::string(label(*override_)) + " is not supported on compute capability " +
@@ -114,6 +125,12 @@ Profile pick(const Facts& facts, const Overrides& overrides) {
                                                   : (facts.has_fp8 ? attn::Path::mma_fp8 : attn::Path::mma_int8);
   p.dense = choose("attn-dense", overrides.dense, default_attn, facts);
   p.sparse = choose("attn-sparse", overrides.sparse, default_attn, facts);
+  // VAE decoder attention backend: FP8 e4m3 needs an FP8 tensor core (sm_89+),
+  // so Volta (sm_70 / V100) falls back to the INT8-quantized kernel. The
+  // fallback is reported, never silent.
+  const VaePath default_vae = facts.has_fp8 ? VaePath::fp8 : VaePath::int8;
+  const VaePath requested_vae = overrides.vae.value_or(VaePath::auto_);
+  profile.vae = requested_vae == VaePath::auto_ ? default_vae : choose("vae", overrides.vae, default_vae, facts);
 #ifndef TELA_HAVE_SM70_ATTN
   if (p.dense == attn::Path::mma_f16 || p.sparse == attn::Path::mma_f16)
     throw std::runtime_error(
@@ -143,6 +160,10 @@ bool supported(attn::Path path, const Facts& facts) {
     return false;
 #endif
   }
+  return true;
+}
+bool supported(VaePath path, const Facts& facts) {
+  if (path == VaePath::fp8) return facts.has_fp8;
   return true;
 }
 

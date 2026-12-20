@@ -576,6 +576,7 @@ class H3Pipeline final : public engine::Pipeline {
     const auto start = Clock::now();
     model::Options next = resolve_options(model::parse(common, false), true, true, true);
     const gpu::Profile profile = model::pick_profile(gpu::read(next.device), next);
+    model::apply_vae_backend(profile);
     if (!next.controlnet.path.empty() && profile.precision.weights != linear::Format::int8 &&
         profile.precision.weights != linear::Format::bf16)
       throw engine::ValidationError("controlnet: --controlnet needs --quant dit=int8 or dit=bf16", "controlnet");

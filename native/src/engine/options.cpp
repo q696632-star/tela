@@ -127,6 +127,12 @@ void apply_quant(Options& opts, std::string_view value) {
       {"fp8", attn::Path::mma_fp8}, {"int8", attn::Path::mma_int8},
       {"fp16", attn::Path::mma_f16},
   };
+  // "vae" = VAE 解码 attention 后端（PR5）。auto 按设备能力选：sm_89+ 用 FP8
+  // e4m3，sm_70 (Volta) 没有 FP8 tensor core，只能用 INT8 量化路径
+  // （tensor core 指令由 dp4a 模拟，数值精确）。
+  static constexpr std::pair<std::string_view, gpu::VaePath> k_vae[] = {
+      {"auto", gpu::VaePath::auto_}, {"int8", gpu::VaePath::int8}, {"fp8", gpu::VaePath::fp8},
+  };
 
   if (part == "dit") {
     const auto [fmt, path] = named("quant", value, k_dit, type);
@@ -137,6 +143,8 @@ void apply_quant(Options& opts, std::string_view value) {
     opts.overrides.dense = named("quant", value, k_attn_dense, type);
   } else if (part == "attn-sparse") {
     opts.overrides.sparse = named("quant", value, k_attn, type);
+  } else if (part == "vae") {
+    opts.overrides.vae = named("quant", value, k_vae, type);
   } else if (part == "text") {
     opts.text_quant = type;
     opts.has_explicit_text_quant = (type != "auto");

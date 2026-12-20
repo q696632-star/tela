@@ -24,6 +24,25 @@ enum class EncodePrecision : std::uint8_t {
   int8_levels01,
 };
 
+// VAE decoder attention backend.
+//
+// `auto_` resolves at launch time: the FP8 e4m3 kernel when the device has an
+// FP8 tensor core (compute capability 8.9 / Ada, 9.0 / Hopper, 10.x /
+// Blackwell), the INT8-quantized kernel otherwise. Volta (sm_70 / V100) has no
+// FP8 support at all - there the INT8 kernel runs with the tensor core mma
+// emulated in dp4a, which stays numerically exact.
+enum class DecAttnBackend : std::uint8_t {
+  auto_,
+  int8,
+  fp8,
+};
+
+// Selects the backend for the whole process (set once, at engine setup).
+void set_dec_attn_backend(DecAttnBackend backend) noexcept;
+DecAttnBackend dec_attn_backend() noexcept;
+// Backend that would actually run on this device: "fp8" or "int8".
+const char* dec_attn_backend_name();
+
 struct EncodeTap {
   std::string name;
   int c = 0, t = 0, h = 0, w = 0;

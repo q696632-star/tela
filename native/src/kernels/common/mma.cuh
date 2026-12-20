@@ -238,6 +238,79 @@ __device__ __forceinline__ void mma_m16n8k32_s8_sm70(std::int32_t (&d)[4], const
   d[3] = acc3;
 }
 
+// mma.m16n8k32.row.col.s32.u8.s8.s32, emulated with dp4a.
+//
+// Same fragment layout as the s8 x s8 case above, but the A operand is
+// *unsigned* 8-bit while B is *signed* 8-bit. dp4a reads both operands as
+// signed bytes, so the unsigned A bytes need a correction:
+//   u8(a) * b = s8(a) * b + 256 * b      for every byte whose high bit is set.
+// The correction is a second dp4a against a 0/1 mask, so the result stays exact.
+// This matters: the VAE decoder packs attention probabilities into u8 (values up
+// to 255), so the high bit is routinely set - a missing correction would
+// silently corrupt the output instead of failing.
+__device__ __forceinline__ void mma_m16n8k32_u8s8_sm70(std::int32_t (&d)[4], const std::uint32_t (&a)[4],
+                                                      std::uint32_t b0, std::uint32_t b1) {
+  const int lane = sm70_lane_id();
+  const int g = lane >> 2;
+  const int tig = lane & 3;
+  const int n0 = 2 * tig;
+  const int n1 = n0 + 1;
+  std::int32_t acc0 = d[0], acc1 = d[1], acc2 = d[2], acc3 = d[3];
+#pragma unroll
+  for (int c = 0; c < 8; ++c) {
+    const int peer = c & 3;
+    const int asrc = 4 * g + peer;
+    const int bsrc0 = 4 * n0 + peer;
+    const int bsrc1 = 4 * n1 + peer;
+    const std::uint32_t a_row = __shfl_sync(0xffffffffu, (c < 4) ? a[0] : a[2], asrc);
+    const std::uint32_t a_row8 = __shfl_sync(0xffffffffu, (c < 4) ? a[1] : a[3], asrc);
+    const std::uint32_t n0_w = __shfl_sync(0xffffffffu, (c < 4) ? b0 : b1, bsrc0);
+    const std::uint32_t n1_w = __shfl_sync(0xffffffffu, (c < 4) ? b0 : b1, bsrc1);
+    // 0/1 per byte: 1 exactly where the unsigned A byte has its high bit set.
+    const std::uint32_t mask0 = (a_row >> 7) & 0x01010101u;
+    const std::uint32_t mask8 = (a_row8 >> 7) & 0x01010101u;
+    acc0 = dp4a(acc0, a_row, n0_w);
+    acc1 = dp4a(acc1, a_row, n1_w);
+    acc2 = dp4a(acc2, a_row8, n0_w);
+    acc3 = dp4a(acc3, a_row8, n1_w);
+    // Unsigned-A correction: 256 * sum of the signed B bytes the mask selects.
+    const std::uint32_t corr0 = static_cast<std::uint32_t>(dp4a(0, mask0, n0_w)) * 256u;
+    const std::uint32_t corr1 = static_cast<std::uint32_t>(dp4a(0, mask0, n1_w)) * 256u;
+    const std::uint32_t corr2 = static_cast<std::uint32_t>(dp4a(0, mask8, n0_w)) * 256u;
+    const std::uint32_t corr3 = static_cast<std::uint32_t>(dp4a(0, mask8, n1_w)) * 256u;
+    acc0 = static_cast<std::int32_t>(static_cast<std::uint32_t>(acc0) + corr0);
+    acc1 = static_cast<std::int32_t>(static_cast<std::uint32_t>(acc1) + corr1);
+    acc2 = static_cast<std::int32_t>(static_cast<std::uint32_t>(acc2) + corr2);
+    acc3 = static_cast<std::int32_t>(static_cast<std::uint32_t>(acc3) + corr3);
+  }
+  d[0] = acc0;
+  d[1] = acc1;
+  d[2] = acc2;
+  d[3] = acc3;
+}
+
+// mma.m16n8k16.row.col.f16.f16.f16.f16, emulated with FFMA in fp32.
+//
+// The hardware accumulates in fp16 (D is an fp16 pair); the emulation
+// accumulates in fp32 and rounds once per mma, so it is never less accurate
+// than the hardware. Fragment layout is the one of mma_m16n8k16_sm70:
+//   d[0] = {D[g][2tig], D[g][2tig+1]}, d[1] = {D[g+8][2tig], D[g+8][2tig+1]}
+__device__ __forceinline__ void mma_m16n8k16_f16acc_sm70(std::uint32_t (&d)[2], const std::uint32_t (&a)[4],
+                                                        std::uint32_t b0, std::uint32_t b1) {
+  float acc[4];
+  const __half2 lo0 = *reinterpret_cast<const __half2*>(&d[0]);
+  const __half2 lo1 = *reinterpret_cast<const __half2*>(&d[1]);
+  acc[0] = __low2float(lo0);
+  acc[1] = __high2float(lo0);
+  acc[2] = __low2float(lo1);
+  acc[3] = __high2float(lo1);
+  mma_m16n8k16_sm70<false>(acc, a, b0, b1);
+  const __half2 h0 = __floats2half2_rn(acc[0], acc[1]);
+  const __half2 h1 = __floats2half2_rn(acc[2], acc[3]);
+  d[0] = *reinterpret_cast<const std::uint32_t*>(&h0);
+  d[1] = *reinterpret_cast<const std::uint32_t*>(&h1);
+}
+
 #endif  // __CUDA_ARCH__ < 750
 
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800

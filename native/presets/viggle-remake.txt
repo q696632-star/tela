@@ -1,0 +1,9 @@
+remake=on
+lora=none
+sampler=euler
+cfg=1.0
+knots=1.0,0.990476,0.965243,0.923077,0.8,0.631579,0.0
+audio=forced
+megapixels=0.38
+keyframe-until=0.9
+spark=on

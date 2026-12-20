@@ -1,0 +1,9 @@
+{
+ "source": "Qwen/Qwen3-VL-32B-Instruct (https://huggingface.co/Qwen/Qwen3-VL-32B-Instruct)",
+ "license": "Apache-2.0",
+ "sha256": {
+  "vocab.json": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910",
+  "merges.txt": "599bab54075088774b1733fde865d5bd747cbcc7a547c5bc12610e874e26f5e3",
+  "tokenizer_config.json": "c2da771801886ad9ae98181793ffd3dfb7f1af30f6f7c6a4e15d7dbba52e2399"
+ }
+}

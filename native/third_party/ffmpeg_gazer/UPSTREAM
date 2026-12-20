@@ -1,0 +1,2 @@
+CodecOPSD codec gazer: FFmpeg 5.1 (https://ffmpeg.org/releases/ffmpeg-5.1.tar.bz2, sha256 32b56fb01ce90d452958ae25e91c9564abf49ed5453c127bec23c63e530aa8fa) with ffmpeg-5.1.patch, copied unchanged from the codecopsd-codec 0.1.0 wheel (Kiteretsu77/CodecOPSD release v0.1.0).
+The patch makes the H.264 decoder write 128 + residual instead of prediction + residual and flag skipped macroblocks, which --ref-tokens codec reads. FFmpeg and the patched FFmpeg are LGPL-2.1 or later (LICENSE.LGPL-2.1). scripts/build_codec_gazer.sh builds the shared libraries (LGPL-2.1 dynamic linking).

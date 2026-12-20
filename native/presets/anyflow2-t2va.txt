@@ -1,0 +1,6 @@
+lora=anyflow2_h3_t2va_33b_4step_bf16.safetensors:1.0:fold
+sampler=euler
+cfg=1.0
+shift=12/3
+steps=4
+spark=on

@@ -1,0 +1,7 @@
+checkpoint=Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors
+lora=anyflow2_h3_ref2va_33b_4step_bf16.safetensors:1.0:fold
+sampler=euler
+cfg=1.0
+shift=12/3
+steps=4
+spark=on

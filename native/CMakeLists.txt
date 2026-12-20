@@ -208,7 +208,75 @@ list(FILTER _tela_kernel_sources EXCLUDE REGEX "(^|/)w4a4_c\\.cu$")
 set(_tela_kernel_120a_sources ${_tela_kernel_sources})
 list(FILTER _tela_kernel_sources EXCLUDE REGEX "_120a\\.cu$")
 list(FILTER _tela_kernel_120a_sources INCLUDE REGEX "_120a\\.cu$")
+
+# ---------------------------------------------------------------------------
+# sm_70 (Volta / V100) fp16 attention backend
+#
+#  - third_party/flash_attn_sm70 : ComfyUI 插件公开的 FA2 sm70 稀疏内核（只读依赖）
+#  - third_party/aten_stub      : ATen / c10 最小桩（dropout 关闭时不需要 torch）
+#  - src/kernels/attn/sol/*.cu   : 我们自己的 launcher / staging
+#
+# FA2 的 cute kernel 是 Volta 专属，**不能**进 tela_kernels（那个 target 编译多 arch），
+# 必须放在 CUDA_ARCHITECTURES=70 的独立目标里。
+# ---------------------------------------------------------------------------
+option(TELA_SM70_ATTN "Build the sm_70 fp16 flash-attention backend" OFF)
+
+if(TELA_SM70_ATTN)
+  # src/kernels/attn/sol/** 由 tela_attn_sm70 目标单独编译（arch 70），
+  # 必须从 tela_kernels 的通用 glob 里剔除，否则会在 arch 86/89/120 下再编一遍。
+  list(FILTER _tela_kernel_sources EXCLUDE REGEX "kernels/attn/sol/")
+
+  set(_tela_sm70_fa_dir "${PROJECT_SOURCE_DIR}/third_party/flash_attn_sm70/src")
+
+  add_library(tela_attn_sm70 OBJECT
+    ${_tela_sm70_fa_dir}/flash_fwd_sparse_hdim128_sm70.cu
+    src/kernels/attn/sol/flash_sm70.cu
+  )
+  target_include_directories(tela_attn_sm70 PRIVATE
+    ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}/include
+    ${_tela_sm70_fa_dir}
+  )
+  target_include_directories(tela_attn_sm70 SYSTEM PRIVATE
+    # 插件自带的 cutlass **优先**：上游 cutlass（4.x 系）没有 cutlass/layout/layout.h，
+    # FA2 sm70 内核需要它（R1）。上游 cutlass 保留在后面兜底。
+    ${PROJECT_SOURCE_DIR}/third_party/flash_attn_sm70/cutlass/include
+    ${PROJECT_SOURCE_DIR}/third_party/cutlass/include
+    ${PROJECT_SOURCE_DIR}/third_party/aten_stub
+  )
+  # FA2 内核是 Volta 专属：只编 sm_70。
+  set_target_properties(tela_attn_sm70 PROPERTIES
+    CUDA_ARCHITECTURES "70"
+    CUDA_SEPARABLE_COMPILATION OFF
+  )
+  # FLASH_NAMESPACE 决定 FA2 的命名空间（namespace_config.h:56-57）。
+  target_compile_definitions(tela_attn_sm70 PRIVATE
+    FLASH_NAMESPACE=fa2_tela_sm70
+    TELA_HAVE_SM70_ATTN=1
+  )
+  # dropout / softcap / alibi / local 都不需要：模板分支更少，编译更快。
+  # -include optional：FA2 的 utils.h 用了 std::optional 却没 include <optional>
+  # （torch 环境靠传递包含解决，裸编时缺失）。
+  target_compile_options(tela_attn_sm70 PRIVATE
+    "$<$<COMPILE_LANGUAGE:CUDA>:-DFLASHATTENTION_DISABLE_DROPOUT>"
+    "$<$<COMPILE_LANGUAGE:CUDA>:-DFLASHATTENTION_DISABLE_SOFTCAP>"
+    "$<$<COMPILE_LANGUAGE:CUDA>:-DFLASHATTENTION_DISABLE_LOCAL>"
+    "$<$<COMPILE_LANGUAGE:CUDA>:-DFLASHATTENTION_DISABLE_ALIBI>"
+    "$<$<COMPILE_LANGUAGE:CUDA>:-DFLASHATTENTION_DISABLE_BACKWARD>"
+    "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>"
+    "$<$<COMPILE_LANGUAGE:CUDA>:-include>"
+    "$<$<COMPILE_LANGUAGE:CUDA>:optional>"
+  )
+  target_link_libraries(tela_attn_sm70 PRIVATE tela_core)
+  tela_apply_warnings(tela_attn_sm70)
+endif()
+
 add_library(tela_kernels STATIC ${_tela_kernel_sources})
+if(TELA_SM70_ATTN)
+  # 把 arch 70 的对象并进 tela_kernels（上游接线在 PR3）。
+  target_sources(tela_kernels PRIVATE $<TARGET_OBJECTS:tela_attn_sm70>)
+  target_compile_definitions(tela_kernels PRIVATE TELA_HAVE_SM70_ATTN=1)
+endif()
 target_link_libraries(tela_kernels PUBLIC tela_core CUDA::cublasLt)
 target_include_directories(tela_kernels PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_include_directories(tela_kernels SYSTEM PRIVATE third_party/cutlass/include)
@@ -840,6 +908,20 @@ if(TELA_TESTS)
     PROPERTIES LABELS "cpu;mt"
   )
 
+  if(TELA_SM70_ATTN)
+    # sm70 FA2 稀疏内核的数值验证（全选 CSR == dense attention）。
+    #
+    # **不**走 tela_add_test：那条路径会经 tela_test_support → tela_gpu → tela_kernels，
+    # 而上游 sm70 全量构建本身有无关失败（见 nas/SM70_PORT.md §4），会把本测试连带阻塞。
+    # 这里只依赖 arch 70 的 tela_attn_sm70 对象 + cudart。
+    add_executable(test_kernels_attn_sol_sm70 "${PROJECT_SOURCE_DIR}/tests/l0/kernels_attn_sol_sm70.cu")
+    target_include_directories(test_kernels_attn_sol_sm70 PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(test_kernels_attn_sol_sm70 PRIVATE CUDA::cudart $<TARGET_OBJECTS:tela_attn_sm70>)
+    set_target_properties(test_kernels_attn_sol_sm70 PROPERTIES CUDA_ARCHITECTURES "70")
+    tela_apply_warnings(test_kernels_attn_sol_sm70)
+    add_test(NAME kernels_attn_sol_sm70 COMMAND test_kernels_attn_sol_sm70)
+    set_tests_properties(kernels_attn_sol_sm70 PROPERTIES LABELS "l0" SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu TIMEOUT 900)
+  endif()
   tela_add_test(l0 basis_head tests/l0/basis_head.cu tela_h3_dit)
   tela_add_test(l0 seedvr2_ops tests/l0/seedvr2_ops.cpp tela_seedvr2)
   tela_add_test(l0 seedvr2_color_fix tests/l0/seedvr2_color_fix.cpp tela_seedvr2)

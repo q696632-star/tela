@@ -333,20 +333,110 @@ __device__ __forceinline__ void cp_async_wait() {
 #endif
 }
 
+// sm_70 has no ldmatrix: the shared helpers in kernels/common/mma.cuh reproduce the
+// hardware fragment bytes with plain ld.shared + warp shuffles.
 __device__ __forceinline__ void ldmatrix_x2(std::uint32_t& r0, std::uint32_t& r1, const void* smem_ptr) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 750
+  std::uint32_t r[2];
+  tela::kernels::ldmatrix_x2(r, smem_ptr);
+  r0 = r[0];
+  r1 = r[1];
+#else
   const std::uint32_t addr = static_cast<std::uint32_t>(__cvta_generic_to_shared(smem_ptr));
   asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n"
                : "=r"(r0), "=r"(r1)
                : "r"(addr));
+#endif
 }
 
 __device__ __forceinline__ void ldmatrix_x4(std::uint32_t& r0, std::uint32_t& r1, std::uint32_t& r2,
                                                    std::uint32_t& r3, const void* smem_ptr) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 750
+  std::uint32_t r[4];
+  tela::kernels::ldmatrix_x4(r, smem_ptr);
+  r0 = r[0];
+  r1 = r[1];
+  r2 = r[2];
+  r3 = r[3];
+#else
   const std::uint32_t addr = static_cast<std::uint32_t>(__cvta_generic_to_shared(smem_ptr));
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
                : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
                : "r"(addr));
+#endif
 }
+
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 750
+// ---------------------------------------------------------------------------
+// sm_70: Volta has no sub-byte tensor core at all (the .s4 mma is sm_80+), so
+// mma.m16n8k64.s4 is emulated with plain int32 arithmetic.
+//
+// Fragment layout (PTX ISA 9.7.16.5.11), groupID = lane >> 2, tig = lane & 3:
+//   a0 = A[g][8tig .. 8tig+7]       a1 = A[g+8][8tig .. 8tig+7]
+//   a2 = A[g][8tig+32 .. 8tig+39]   a3 = A[g+8][8tig+32 .. 8tig+39]
+//   b0 = B[g][8tig .. 8tig+7]       b1 = B[g][8tig+32 .. 8tig+39]
+//   d0 = D[g][2tig], d1 = D[g][2tig+1], d2 = D[g+8][2tig], d3 = D[g+8][2tig+1]
+// A 32-bit register holds eight s4 values, a0 in the least significant nibble.
+// The 64-wide k axis is cut into eight chunks of eight values; chunk c lives in
+// the lane with groupID g (A) resp. groupID n (B) and tig = c % 4.
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ void unpack_s4x8_s8x8(std::uint32_t w, std::int32_t (&v)[8]) {
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    const int nib = static_cast<int>((w >> (4 * j)) & 0xFu);
+    v[j] = nib - ((nib & 8) << 1);  // sign extend the 4-bit value
+  }
+}
+
+__device__ __forceinline__ std::uint32_t pack_s8x4(const std::int32_t (&v)[8], int off) {
+  return static_cast<std::uint32_t>(static_cast<std::uint8_t>(v[off])) |
+         (static_cast<std::uint32_t>(static_cast<std::uint8_t>(v[off + 1])) << 8) |
+         (static_cast<std::uint32_t>(static_cast<std::uint8_t>(v[off + 2])) << 16) |
+         (static_cast<std::uint32_t>(static_cast<std::uint8_t>(v[off + 3])) << 24);
+}
+
+// __noinline__: 这个模拟体在内核里被展开很多次，内联会让 int4 内核的编译时间
+// 和代码体积爆炸（int4 路径在 V100 上没有硬件可用，慢一点无所谓）。
+__device__ __noinline__ void mma_s4_m16n8k64_sm70(std::int32_t (&d)[4], const std::uint32_t (&a)[4],
+                                                    std::uint32_t b0, std::uint32_t b1, bool accumulate) {
+  const int lane = tela::kernels::sm70_lane_id();
+  const int g = lane >> 2;
+  const int tig = lane & 3;
+  const int n0 = 2 * tig;
+  const int n1 = n0 + 1;
+  std::int32_t acc0 = accumulate ? d[0] : 0;
+  std::int32_t acc1 = accumulate ? d[1] : 0;
+  std::int32_t acc2 = accumulate ? d[2] : 0;
+  std::int32_t acc3 = accumulate ? d[3] : 0;
+#pragma unroll
+  for (int c = 0; c < 8; ++c) {
+    const int peer_a = 4 * g + (c & 3);
+    const int peer_b0 = 4 * n0 + (c & 3);
+    const int peer_b1 = 4 * n1 + (c & 3);
+    const std::uint32_t ag = __shfl_sync(0xffffffffu, (c < 4) ? a[0] : a[2], peer_a);
+    const std::uint32_t ag8 = __shfl_sync(0xffffffffu, (c < 4) ? a[1] : a[3], peer_a);
+    const std::uint32_t bn0 = __shfl_sync(0xffffffffu, (c < 4) ? b0 : b1, peer_b0);
+    const std::uint32_t bn1 = __shfl_sync(0xffffffffu, (c < 4) ? b0 : b1, peer_b1);
+    std::int32_t av[8], av8[8], bv0[8], bv1[8];
+    unpack_s4x8_s8x8(ag, av);
+    unpack_s4x8_s8x8(ag8, av8);
+    unpack_s4x8_s8x8(bn0, bv0);
+    unpack_s4x8_s8x8(bn1, bv1);
+    acc0 = tela::kernels::dp4a(acc0, pack_s8x4(av, 0), pack_s8x4(bv0, 0));
+    acc0 = tela::kernels::dp4a(acc0, pack_s8x4(av, 4), pack_s8x4(bv0, 4));
+    acc1 = tela::kernels::dp4a(acc1, pack_s8x4(av, 0), pack_s8x4(bv1, 0));
+    acc1 = tela::kernels::dp4a(acc1, pack_s8x4(av, 4), pack_s8x4(bv1, 4));
+    acc2 = tela::kernels::dp4a(acc2, pack_s8x4(av8, 0), pack_s8x4(bv0, 0));
+    acc2 = tela::kernels::dp4a(acc2, pack_s8x4(av8, 4), pack_s8x4(bv0, 4));
+    acc3 = tela::kernels::dp4a(acc3, pack_s8x4(av8, 0), pack_s8x4(bv1, 0));
+    acc3 = tela::kernels::dp4a(acc3, pack_s8x4(av8, 4), pack_s8x4(bv1, 4));
+  }
+  d[0] = acc0;
+  d[1] = acc1;
+  d[2] = acc2;
+  d[3] = acc3;
+}
+#endif
 
 __device__ __forceinline__ void mma_s4_m16n8k64_zero(std::int32_t& d0, std::int32_t& d1, std::int32_t& d2,
                                                      std::int32_t& d3, std::uint32_t a0, std::uint32_t a1,
@@ -359,6 +449,14 @@ __device__ __forceinline__ void mma_s4_m16n8k64_zero(std::int32_t& d0, std::int3
       "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
       : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(z), "r"(z), "r"(z), "r"(z));
+#elif !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 750
+  std::int32_t d[4] = {0, 0, 0, 0};
+  const std::uint32_t a[4] = {a0, a1, a2, a3};
+  mma_s4_m16n8k64_sm70(d, a, b0, b1, false);
+  d0 = d[0];
+  d1 = d[1];
+  d2 = d[2];
+  d3 = d[3];
 #else
   asm volatile("mma.sync.aligned.m8n8k32.row.col.satfinite.s32.s4.s4.s32 {%0, %1}, {%2}, {%3}, {%4, %5};\n"
                : "=r"(d0), "=r"(d1)
@@ -385,6 +483,14 @@ __device__ __forceinline__ void mma_s4_m16n8k64_acc(std::int32_t& d0, std::int32
       "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
       : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#elif !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 750
+  std::int32_t d[4] = {d0, d1, d2, d3};
+  const std::uint32_t a[4] = {a0, a1, a2, a3};
+  mma_s4_m16n8k64_sm70(d, a, b0, b1, true);
+  d0 = d[0];
+  d1 = d[1];
+  d2 = d[2];
+  d3 = d[3];
 #else
   asm volatile("mma.sync.aligned.m8n8k32.row.col.satfinite.s32.s4.s4.s32 {%0, %1}, {%2}, {%3}, {%0, %1};\n"
                : "+r"(d0), "+r"(d1)

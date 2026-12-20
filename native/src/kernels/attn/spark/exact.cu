@@ -10,6 +10,7 @@
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <stdexcept>
 
 namespace tela::attn::spark {
 namespace {
@@ -1042,6 +1043,9 @@ void run_exact_fp4_from_int8_120a(const Dims&, const std::int32_t*, const std::i
 
 void run_exact(const Dims& dims, const std::int32_t* query_permutation, const std::int32_t* order, const Buffers& b,
                __nv_bfloat16* out, Path path, cudaStream_t stream, bool v_already_fp8, int out_heads) {
+  if (path == Path::mma_f16)
+    throw std::runtime_error(
+        "spark: Path::mma_f16 is served by sol::attend_sol (sm_70 fp16 backend), not by the Spark path");
   const int eff_out_heads = out_heads > 0 ? out_heads : dims.heads;
   if (path == Path::mma_fp4) {
     run_exact_fp4_from_int8_120a(dims, query_permutation, order, b, out, k_default_fp4_pv_mode, stream, v_already_fp8,

@@ -222,9 +222,11 @@ list(FILTER _tela_kernel_120a_sources INCLUDE REGEX "_120a\\.cu$")
 option(TELA_SM70_ATTN "Build the sm_70 fp16 flash-attention backend" OFF)
 
 if(TELA_SM70_ATTN)
-  # src/kernels/attn/sol/** 由 tela_attn_sm70 目标单独编译（arch 70），
+  # src/kernels/attn/sol/** 的 .cu 由 tela_attn_sm70 目标单独编译（arch 70），
   # 必须从 tela_kernels 的通用 glob 里剔除，否则会在 arch 86/89/120 下再编一遍。
-  list(FILTER _tela_kernel_sources EXCLUDE REGEX "kernels/attn/sol/")
+  # 注意：只排除 .cu —— sol/sol_stub.cpp 是 host-only 的占位实现（没开 sm70 后端时
+  # 抛错），必须留在 tela_kernels 里，否则 attn.cu 的 sol::attend_sol 引用链接不上。
+  list(FILTER _tela_kernel_sources EXCLUDE REGEX "kernels/attn/sol/.*\\.cu$")
 
   set(_tela_sm70_fa_dir "${PROJECT_SOURCE_DIR}/third_party/flash_attn_sm70/src")
 
@@ -233,6 +235,8 @@ if(TELA_SM70_ATTN)
     src/kernels/attn/sol/flash_sm70.cu
     src/kernels/attn/sol/route_sol.cu
     src/kernels/attn/sol/convert_sol.cu
+    # 上游接线：attn::attend() 的 Path::mma_f16 分支（prep / CSR / FA2 / 回写）。
+    src/kernels/attn/sol/attend_sol.cu
   )
   target_include_directories(tela_attn_sm70 PRIVATE
     ${PROJECT_SOURCE_DIR}/src
@@ -277,7 +281,9 @@ add_library(tela_kernels STATIC ${_tela_kernel_sources})
 if(TELA_SM70_ATTN)
   # 把 arch 70 的对象并进 tela_kernels（上游接线在 PR3）。
   target_sources(tela_kernels PRIVATE $<TARGET_OBJECTS:tela_attn_sm70>)
-  target_compile_definitions(tela_kernels PRIVATE TELA_HAVE_SM70_ATTN=1)
+  # PUBLIC：tela_gpu（gpu/profile.cpp）也要看到它，才能在没编 sm70 后端时
+  # 明确拒绝 Path::mma_f16，而不是让它跑到运行期才炸。
+  target_compile_definitions(tela_kernels PUBLIC TELA_HAVE_SM70_ATTN=1)
 endif()
 target_link_libraries(tela_kernels PUBLIC tela_core CUDA::cublasLt)
 target_include_directories(tela_kernels PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
@@ -923,6 +929,20 @@ if(TELA_TESTS)
     tela_apply_warnings(test_kernels_attn_sol_sm70)
     add_test(NAME kernels_attn_sol_sm70 COMMAND test_kernels_attn_sol_sm70)
     set_tests_properties(kernels_attn_sol_sm70 PROPERTIES LABELS "l0" SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu TIMEOUT 900)
+
+    # 上游接线（PR3）的端到端数值验证：attn::attend(Path::mma_f16) 与 dense 参考对比。
+    add_executable(test_kernels_attn_mma_f16_sm70
+      "${PROJECT_SOURCE_DIR}/tests/l0/kernels_attn_mma_f16_sm70.cu"
+      # 上游接线本身（attn.cu 只有 host 代码，arch 70 可编）：测试走真实的
+      # attn::attend() 分派，而不是直接调 sol::attend_sol。
+      "${PROJECT_SOURCE_DIR}/src/kernels/attn/attn.cu"
+    )
+    target_include_directories(test_kernels_attn_mma_f16_sm70 PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(test_kernels_attn_mma_f16_sm70 PRIVATE CUDA::cudart $<TARGET_OBJECTS:tela_attn_sm70>)
+    set_target_properties(test_kernels_attn_mma_f16_sm70 PROPERTIES CUDA_ARCHITECTURES "70")
+    tela_apply_warnings(test_kernels_attn_mma_f16_sm70)
+    add_test(NAME kernels_attn_mma_f16_sm70 COMMAND test_kernels_attn_mma_f16_sm70)
+    set_tests_properties(kernels_attn_mma_f16_sm70 PROPERTIES LABELS "l0" SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu TIMEOUT 900)
   endif()
   tela_add_test(l0 basis_head tests/l0/basis_head.cu tela_h3_dit)
   tela_add_test(l0 seedvr2_ops tests/l0/seedvr2_ops.cpp tela_seedvr2)

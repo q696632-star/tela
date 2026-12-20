@@ -252,17 +252,8 @@ Workspace carve(char* p, int rows, int kv_rows, int heads) {
 }  // namespace
 
 std::size_t route_workspace_bytes(int rows, int kv_rows, int heads) {
-  const int kv = kv_rows > 0 ? kv_rows : rows;
-  const int nb = (kv + kBlock - 1) / kBlock;
-  const int nqb = (rows + kBlock - 1) / kBlock;
-  size_t total = 0;
-  total += align_up(static_cast<size_t>(nb) * heads * kHeadDim * sizeof(float));
-  total += align_up(static_cast<size_t>(nqb) * heads * kHeadDim * sizeof(float));
-  total += align_up(static_cast<size_t>(heads) * kHeadDim * sizeof(float));
-  total += align_up(static_cast<size_t>(heads) * kHeadDim * sizeof(float));
-  total += align_up(static_cast<size_t>(nqb) * heads * sizeof(float));
-  total += align_up(static_cast<size_t>(static_cast<size_t>(heads) * nqb) * nb * sizeof(float));
-  return total;
+  // 与 sizes::route_scratch_bytes 同源（sol.h）：避免两处算式漂移。
+  return sizes::route_scratch_bytes(rows, kv_rows, heads);
 }
 
 namespace {
@@ -295,7 +286,7 @@ void carve_csr(char* p, int rows_total, int nnz_s, RouteCsr* out) {
 
 void route_csr(const __half* q, const __half* k, int rows, int kv_rows, int heads,
                const RouteParams& params, RouteCsr* out, void* workspace,
-               std::size_t workspace_bytes_in, cudaStream_t stream) {
+               std::size_t workspace_bytes_in, cudaStream_t stream, void* csr_buffer) {
   if (!q || !k || !out || rows <= 0 || heads <= 0) return;
   const int kv = kv_rows > 0 ? kv_rows : rows;
   const int nb = (kv + kBlock - 1) / kBlock;
@@ -303,15 +294,18 @@ void route_csr(const __half* q, const __half* k, int rows, int kv_rows, int head
   const int rows_total = heads * nqb;
   const int nnz_s = params.nnz_s > 0 ? params.nnz_s : (nb > 256 ? nb : 256);
 
-  // CSR 显存（一次分配，route_csr_free 释放）
+  // CSR 显存：调用方给了缓冲区就用它（out->owned 保持 null → route_csr_free 不会 free）；
+  // 否则自己分配一次（由 route_csr_free 释放）。
   if (!out->owned) {
-    void* mem = nullptr;
-    const size_t need = csr_bytes(rows_total, nnz_s);
-    if (cudaMalloc(&mem, need) != cudaSuccess) {
-      std::fprintf(stderr, "sol: route_csr cudaMalloc(%zu) failed\n", need);
-      return;
+    void* mem = csr_buffer;
+    if (!mem) {
+      const size_t need = csr_bytes(rows_total, nnz_s);
+      if (cudaMalloc(&mem, need) != cudaSuccess) {
+        std::fprintf(stderr, "sol: route_csr cudaMalloc(%zu) failed\n", need);
+        return;
+      }
+      out->owned = mem;
     }
-    out->owned = mem;
     carve_csr(static_cast<char*>(mem), rows_total, nnz_s, out);
   }
   out->num_rows = nqb;
@@ -368,7 +362,7 @@ void route_csr(const __half* q, const __half* k, int rows, int kv_rows, int head
   }
 }
 
-void route_csr_dense(int rows, int kv_rows, int heads, RouteCsr* out, cudaStream_t stream) {
+void route_csr_dense(int rows, int kv_rows, int heads, RouteCsr* out, cudaStream_t stream, void* csr_buffer) {
   if (!out || rows <= 0 || heads <= 0) return;
   const int kv = kv_rows > 0 ? kv_rows : rows;
   const int nb = (kv + kBlock - 1) / kBlock;
@@ -377,13 +371,15 @@ void route_csr_dense(int rows, int kv_rows, int heads, RouteCsr* out, cudaStream
   const int nnz_s = nb > 256 ? nb : 256;
 
   if (!out->owned) {
-    void* mem = nullptr;
-    const size_t need = csr_bytes(rows_total, nnz_s);
-    if (cudaMalloc(&mem, need) != cudaSuccess) {
-      std::fprintf(stderr, "sol: route_csr_dense cudaMalloc(%zu) failed\n", need);
-      return;
+    void* mem = csr_buffer;
+    if (!mem) {
+      const size_t need = csr_bytes(rows_total, nnz_s);
+      if (cudaMalloc(&mem, need) != cudaSuccess) {
+        std::fprintf(stderr, "sol: route_csr_dense cudaMalloc(%zu) failed\n", need);
+        return;
+      }
+      out->owned = mem;
     }
-    out->owned = mem;
     carve_csr(static_cast<char*>(mem), rows_total, nnz_s, out);
   }
   out->num_rows = nqb;
@@ -412,7 +408,7 @@ void route_csr_free(RouteCsr* csr) {
 
 void route_csr_bf16(const __nv_bfloat16* q, const __nv_bfloat16* k, int rows, int kv_rows, int heads,
                     const RouteParams& params, RouteCsr* out, void* workspace,
-                    std::size_t workspace_bytes_in, cudaStream_t stream) {
+                    std::size_t workspace_bytes_in, cudaStream_t stream, void* csr_buffer) {
   if (!q || !k) return;
   const int kv = kv_rows > 0 ? kv_rows : rows;
   const size_t q_bytes = static_cast<size_t>(rows) * heads * kHeadDim * sizeof(__half);
@@ -428,7 +424,7 @@ void route_csr_bf16(const __nv_bfloat16* q, const __nv_bfloat16* k, int rows, in
   convert_bf16_to_fp16(q, q_half, rows, heads * kHeadDim, heads * kHeadDim, heads * kHeadDim, stream);
   convert_bf16_to_fp16(k, k_half, kv, heads * kHeadDim, heads * kHeadDim, heads * kHeadDim, stream);
 
-  route_csr(q_half, k_half, rows, kv, heads, params, out, workspace, workspace_bytes_in, stream);
+  route_csr(q_half, k_half, rows, kv, heads, params, out, workspace, workspace_bytes_in, stream, csr_buffer);
 
   cudaStreamSynchronize(stream);
   cudaFree(q_half);

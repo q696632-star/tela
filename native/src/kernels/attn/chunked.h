@@ -39,6 +39,7 @@ void extract_reuse_kv_chunk(const QkvChunkView& qkv, const __nv_bfloat16* k_norm
                             __nv_bfloat16* reuse_kv, cudaStream_t stream, int total_heads = 0, int head_offset = 0);
 
 struct DenseCtx {
+  // 只是默认值（不是分支）；Path::mma_f16 在 dense_begin / dispatch_dense_path 里被显式拒绝。
   Path path = Path::mma_fp8;
   int rows = 0, queries = 0, heads = 0, total_heads = 0, head_offset = 0, tiles = 0;
   bool reuse_kv_stats = false;
@@ -77,6 +78,7 @@ enum class SparkMode : std::uint8_t {
 };
 
 struct SparkCtx {
+  // 只是默认值（不是分支）；Path::mma_f16 由 sol::attend_sol 接管，不会进 Spark 路径。
   Path path = Path::mma_fp8;
   bool is_fp8_v = false;
   SparkMode mode = SparkMode::cold_reblock;

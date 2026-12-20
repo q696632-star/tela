@@ -30,6 +30,12 @@ T choose(const char* key, const std::optional<T>& override_, T fallback, const F
         throw std::runtime_error(std::string(key) + "=fp4 requires Blackwell (sm_120 RTX 5090 / RTX PRO 6000 or sm_121 DGX Spark; detected " +
                                  cc_label(facts.cc) + "); use --quant attn=fp8 or --quant attn=int8");
       }
+      if (*override_ == attn::Path::mma_f16) {
+        throw std::runtime_error(std::string(key) +
+                                 "=fp16 requires a Volta V100 (compute capability 7.0) build with the sm_70 attention "
+                                 "backend (detected " +
+                                 cc_label(facts.cc) + ")");
+      }
     }
     throw std::runtime_error(std::string(key) + "=" + std::string(label(*override_)) + " is not supported on compute capability " +
                              cc_label(facts.cc));
@@ -102,8 +108,17 @@ Profile pick(const Facts& facts, const Overrides& overrides) {
     throw std::runtime_error("dit=" + std::string(label(p.weights)) + " with linear=" + std::string(label(p.linear)) +
                              " is unsupported on compute capability " + cc_label(facts.cc));
   }
-  p.dense = choose("attn-dense", overrides.dense, facts.has_fp8 ? attn::Path::mma_fp8 : attn::Path::mma_int8, facts);
-  p.sparse = choose("attn-sparse", overrides.sparse, facts.has_fp8 ? attn::Path::mma_fp8 : attn::Path::mma_int8, facts);
+  // sm_70 (Volta) 没有 int8 / fp8 tensor core（也没有 ldmatrix，sm_75+）：
+  // 默认走 mma_f16 —— K/V 全 fp16 的 FA2 sm70 后端。
+  const attn::Path default_attn = facts.cc < 75 ? attn::Path::mma_f16
+                                                  : (facts.has_fp8 ? attn::Path::mma_fp8 : attn::Path::mma_int8);
+  p.dense = choose("attn-dense", overrides.dense, default_attn, facts);
+  p.sparse = choose("attn-sparse", overrides.sparse, default_attn, facts);
+#ifndef TELA_HAVE_SM70_ATTN
+  if (p.dense == attn::Path::mma_f16 || p.sparse == attn::Path::mma_f16)
+    throw std::runtime_error(
+        "attn=mma_f16 requires a build with the sm_70 attention backend (configure with -DTELA_SM70_ATTN=ON)");
+#endif
   profile.residency = overrides.residency.value_or(Residency::keep);
   return profile;
 }
@@ -120,6 +135,14 @@ bool supported(linear::Format format, linear::Path path, const Facts& facts) {
 bool supported(attn::Path path, const Facts& facts) {
   if (path == attn::Path::mma_fp8) return facts.has_fp8;
   if (path == attn::Path::mma_fp4) return facts.has_fp4;
+  if (path == attn::Path::mma_f16) {
+#ifdef TELA_HAVE_SM70_ATTN
+    // FA2 的 sm70 内核只能在 Volta（compute capability 7.0）上跑。
+    return facts.cc == 70;
+#else
+    return false;
+#endif
+  }
   return true;
 }
 

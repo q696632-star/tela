@@ -410,25 +410,30 @@ attn::Rows begin_block(const Settings& settings, const Position& at, Resources& 
 
 attn::Plan make(const Settings& settings, const Position& at, const attn::Rows& rows, const attn::Args& args,
                 Resources& resources, void* state, void* scratch, cudaStream_t stream) {
-  if (rows.reuse == attn::Reuse::store) {
+  // R9：sm_70 fp16 后端（Path::mma_f16）没有实现 KV 复用 —— 强制 Reuse::none。
+  // 不能在这里直接改 rows（是 const 引用），用局部副本。
+  attn::Rows eff_rows = rows;
+  if (args.path == attn::Path::mma_f16 && eff_rows.reuse != attn::Reuse::none)
+    eff_rows = {at.layout->rows, attn::Reuse::none};
+  if (eff_rows.reuse == attn::Reuse::store) {
     if (!resources.cache) throw std::runtime_error("plan::make: reuse store without an open ReuseCache");
     __nv_bfloat16* slot = resources.cache->acquire_store(at.block, stream);
     attn::extract_reuse_kv(attn::source(args, args.rows), reusable_begin(*at.layout), args.rows, args.heads, slot, stream);
     resources.cache->commit_store(at.block, stream);
-  } else if (rows.reuse == attn::Reuse::load) {
+  } else if (eff_rows.reuse == attn::Reuse::load) {
     if (!resources.cache) throw std::runtime_error("plan::make: reuse load without an open ReuseCache");
     const int depth = resolve_reuse(settings, at, resources.cache.get(), resources.adaptive_boundaries.get()).depth;
     const __nv_bfloat16* slot = resources.cache->acquire_load(at.block, stream);
-    attn::fill_reuse_qkv(attn::source(args, rows.active_rows), rows.active_rows, args.rows, args.heads, slot,
+    attn::fill_reuse_qkv(attn::source(args, eff_rows.active_rows), eff_rows.active_rows, args.rows, args.heads, slot,
                          const_cast<__nv_bfloat16*>(args.qkv), stream);
     resources.cache->release_load(at.block, stream, at.block + 1 < depth);
   }
   attn::Plan plan = is_dense_step(settings, at)
                         ? dense::make(at, args, state)
-                        : spark::make(settings, at, rows, args, resources.reblock_cache.get(),
+                        : spark::make(settings, at, eff_rows, args, resources.reblock_cache.get(),
                                       static_cast<char*>(state) + dense_state_bytes(*at.layout, args.heads), scratch,
                                       stream);
-  plan.rows = rows;
+  plan.rows = eff_rows;
   return plan;
 }
 

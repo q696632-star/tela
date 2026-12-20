@@ -121,17 +121,20 @@ std::size_t route_workspace_bytes(int rows, int kv_rows, int heads);
 
 // 生成 CSR。q/k 是 fp16 [rows][heads][128]（staging 布局，与 routing.py 的 [S,H,D] 一致）。
 // workspace 可为 nullptr（内部临时分配）；out 必须已初始化（owned == nullptr 时内部分配 CSR）。
+// csr_buffer 非空时从它切 CSR（大小见 sizes::csr_bytes）；此时不接管所有权，
+// route_csr_free 不会 free 它。
 void route_csr(const __half* q, const __half* k, int rows, int kv_rows, int heads,
                const RouteParams& params, RouteCsr* out, void* workspace,
-               std::size_t workspace_bytes, cudaStream_t stream);
+               std::size_t workspace_bytes, cudaStream_t stream, void* csr_buffer = nullptr);
 
 // bf16 入口（上游 Args 是 bf16）：内部先转 fp16 再路由。
 void route_csr_bf16(const __nv_bfloat16* q, const __nv_bfloat16* k, int rows, int kv_rows, int heads,
                     const RouteParams& params, RouteCsr* out, void* workspace,
-                    std::size_t workspace_bytes, cudaStream_t stream);
+                    std::size_t workspace_bytes, cudaStream_t stream, void* csr_buffer = nullptr);
 
-// 全选 CSR（每行选中全部 K 块）——dense 对照 / 调试用。
-void route_csr_dense(int rows, int kv_rows, int heads, RouteCsr* out, cudaStream_t stream);
+// 全选 CSR（每行选中全部 K 块）——dense 对照 / 调试用（上游接线用它实现 dense 路径）。
+void route_csr_dense(int rows, int kv_rows, int heads, RouteCsr* out, cudaStream_t stream,
+                     void* csr_buffer = nullptr);
 
 // 释放 route_csr / route_csr_dense 分配的 CSR 显存。
 void route_csr_free(RouteCsr* csr);
@@ -161,6 +164,12 @@ void convert_bf16_to_fp16(const __nv_bfloat16* src, __half* dst, long long rows,
 void convert_fp16_to_bf16(const __half* src, __nv_bfloat16* dst, long long rows, long long width,
                           long long src_row_stride, long long dst_row_stride, cudaStream_t stream);
 
+// fp16 → bf16 + 行置换（上游接线用）：dst[row_index[i]] = bf16(src[i])。
+// row_index 为 nullptr 时逐行拷贝；active_rows > 0 时跳过目标行号 >= active_rows 的行。
+void convert_fp16_to_bf16_ordered(const __half* src, __nv_bfloat16* dst, long long rows, long long width,
+                                  long long src_row_stride, long long dst_row_stride, const int* row_index,
+                                  int active_rows, cudaStream_t stream);
+
 // fp16 ↔ fp32（逐元素）。
 void convert_fp16_to_fp32(const __half* src, float* dst, long long n, cudaStream_t stream);
 void convert_fp32_to_fp16(const float* src, __half* dst, long long n, cudaStream_t stream);
@@ -172,5 +181,100 @@ void reorder_rows_fp16(const __half* src, __half* dst, long long rows, long long
 void reorder_rows_bf16(const __nv_bfloat16* src, __nv_bfloat16* dst, long long rows, long long width,
                        long long src_row_stride, long long dst_row_stride, const int* row_index,
                        cudaStream_t stream);
+
+// ---------------------------------------------------------------------------
+// 尺寸计算（**host-only，inline**）
+//
+// 为什么放头里：上游的 `attn::workspace_bytes()`（attn.cu）与
+// `chunked::dense_workspace_bytes()`（chunked.cu）在**任何** arch 下都要算
+// mma_f16 的工作区大小，而真正的实现（attend_sol.cu）在 arch 70 的独立目标里。
+// 放头里 → 两边共用同一份算式，不会漂移；也不会引入链接依赖。
+// ---------------------------------------------------------------------------
+namespace sizes {
+
+inline std::size_t align_up(std::size_t n) { return (n + 255) / 256 * 256; }
+
+// staging 单块：rows（或 kv）行 × heads × 128 列的 fp16。
+inline std::size_t stage_bytes(int rows, int heads) {
+  return align_up(static_cast<std::size_t>(rows) * static_cast<std::size_t>(heads) * kHeadDim * sizeof(__half));
+}
+
+// FA2 需要的 softmax_lse / rng_state / cu_seqlens_q / cu_seqlens_k。
+inline std::size_t fa2_scratch_bytes(int rows, int heads) {
+  return align_up(static_cast<std::size_t>(heads) * static_cast<std::size_t>(rows) * sizeof(float)) +
+         align_up(2 * sizeof(std::uint64_t)) + align_up(2 * sizeof(int)) + align_up(2 * sizeof(int));
+}
+
+// 路由工作区（route_sol.cu 的 carve：kc / qc / kc_mean / kc_var / threshold / scores）。
+inline std::size_t route_scratch_bytes(int rows, int kv_rows, int heads) {
+  const int kv = kv_rows > 0 ? kv_rows : rows;
+  const int nb = (kv + kBlockN - 1) / kBlockN;
+  const int nqb = (rows + kBlockM - 1) / kBlockM;
+  return align_up(static_cast<std::size_t>(nb) * heads * kHeadDim * sizeof(float)) +
+         align_up(static_cast<std::size_t>(nqb) * heads * kHeadDim * sizeof(float)) +
+         align_up(static_cast<std::size_t>(heads) * kHeadDim * sizeof(float)) +
+         align_up(static_cast<std::size_t>(heads) * kHeadDim * sizeof(float)) +
+         align_up(static_cast<std::size_t>(nqb) * heads * sizeof(float)) +
+         align_up(static_cast<std::size_t>(heads) * nqb * nb * sizeof(float));
+}
+
+// CSR 四个数组（block_count / block_offset / column_count / column_index）。
+inline std::size_t csr_bytes(int rows, int kv_rows, int heads) {
+  const int kv = kv_rows > 0 ? kv_rows : rows;
+  const int nb = (kv + kBlockN - 1) / kBlockN;
+  const int nqb = (rows + kBlockM - 1) / kBlockM;
+  const std::size_t rows_total = static_cast<std::size_t>(heads) * nqb;
+  const std::size_t nnz_s = nb > 256 ? static_cast<std::size_t>(nb) : 256;
+  return align_up(rows_total * sizeof(int)) + align_up(rows_total * nnz_s * sizeof(int)) +
+         align_up(rows_total * sizeof(int)) + align_up(rows_total * sizeof(int));
+}
+
+// 总工作区：staging(q/k/v/o) + FA2 scratch + 路由 scratch + CSR。
+inline std::size_t total_bytes(int rows, int kv_rows, int heads) {
+  const int kv = kv_rows > 0 ? kv_rows : rows;
+  return stage_bytes(rows, heads) + stage_bytes(kv, heads) + stage_bytes(kv, heads) + stage_bytes(rows, heads) +
+         fa2_scratch_bytes(rows, heads) + route_scratch_bytes(rows, kv, heads) + csr_bytes(rows, kv, heads);
+}
+
+}  // namespace sizes
+
+// 工作区的切分（与 sizes::total_bytes 一一对应）。
+// 名字带 Sol 前缀：route_sol.cu 的匿名命名空间里已经有一个 Workspace（路由的临时缓冲）。
+struct SolWorkspace {
+  __half* q = nullptr;  // [rows][heads][128] fp16
+  __half* k = nullptr;  // [kv][heads][128] fp16
+  __half* v = nullptr;  // [kv][heads][128] fp16
+  __half* o = nullptr;  // [rows][heads][128] fp16
+  void* fa2 = nullptr;    // softmax_lse / rng_state / cu_seqlens
+  void* route = nullptr;  // 路由工作区
+  void* csr = nullptr;    // CSR 四个数组
+};
+
+inline SolWorkspace carve_workspace(void* buffer, int rows, int kv_rows, int heads) {
+  const int kv = kv_rows > 0 ? kv_rows : rows;
+  SolWorkspace w;
+  char* p = static_cast<char*>(buffer);
+  w.q = reinterpret_cast<__half*>(p);
+  p += sizes::stage_bytes(rows, heads);
+  w.k = reinterpret_cast<__half*>(p);
+  p += sizes::stage_bytes(kv, heads);
+  w.v = reinterpret_cast<__half*>(p);
+  p += sizes::stage_bytes(kv, heads);
+  w.o = reinterpret_cast<__half*>(p);
+  p += sizes::stage_bytes(rows, heads);
+  w.fa2 = p;
+  p += sizes::fa2_scratch_bytes(rows, heads);
+  w.route = p;
+  p += sizes::route_scratch_bytes(rows, kv, heads);
+  w.csr = p;
+  return w;
+}
+
+// ---------------------------------------------------------------------------
+// 上游接线（PR3）：`attn::attend()` 的 mma_f16 分支入口。
+//
+// 声明在 kernels/attn/phases.h（上游头），实现在 sol/attend_sol.cu（arch 70 目标）。
+// 没有 sm_70 后端的构建由 sol/sol_stub.cpp 提供抛错版本（见该文件）。
+// ---------------------------------------------------------------------------
 
 }  // namespace tela::attn::sol

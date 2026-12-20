@@ -617,7 +617,10 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int 
 
   DitScratchBytes out;
   out.needs_full_y = !fuse_gate;
-  out.qkv_chunk = fused_quant ? mode.qkv_chunk : 0;
+  // R8：sm_70 fp16 后端（Path::mma_f16）没有实现按 chunk 切 staging 的路径 ——
+  // 第一阶段强制整块（chunked.cu 的 dispatch_dense_path 会显式抛错，不会静默走错路径）。
+  const bool sm70_attn = precision.dense == attn::Path::mma_f16 || precision.sparse == attn::Path::mma_f16;
+  out.qkv_chunk = (fused_quant && !sm70_attn) ? mode.qkv_chunk : 0;
   out.head_groups = (out.qkv_chunk > 0 && fused_quant) ? std::max(1, mode.head_groups) : 1;
   out.swiglu_chunk = fused_quant ? std::min(rows, model.profile.facts.l2 >= (32ull << 20) ? 6144 : 8192)
                                  : std::min(mlp_rows, rows);

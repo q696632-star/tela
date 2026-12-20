@@ -1,5 +1,6 @@
 #include "kernels/attn/chunked.h"
 #include "kernels/attn/common/ptx.cuh"
+#include "kernels/attn/sol/sol.h"
 #include "kernels/attn/rows.cuh"
 #include "kernels/attn/spark/layout.cuh"
 #include "kernels/attn/spark/reblock.h"
@@ -21,7 +22,10 @@ namespace {
 
 constexpr int warps = 8, threads = warps * 32;
 
-__host__ __device__ constexpr bool is_8bit(Path path) { return path != Path::mma_int8_f16; }
+// mma_f16 不走 8bit 量化路径（它由 sol::attend_sol 整条接管，R8：sm70 下禁用 chunk）。
+__host__ __device__ constexpr bool is_8bit(Path path) {
+  return path != Path::mma_int8_f16 && path != Path::mma_f16;
+}
 __host__ __device__ constexpr float dense_v_max(Path path) {
   return (path == Path::mma_fp8 || path == Path::mma_fp4) ? spark::k_fp8_v_max : 127.f;
 }
@@ -881,6 +885,11 @@ void dispatch_dense_path(Path path, Fn&& fn) {
     case Path::mma_fp4: fn(std::integral_constant<Path, Path::mma_fp8>{}); return;
     case Path::mma_int8: fn(std::integral_constant<Path, Path::mma_int8>{}); return;
     case Path::mma_int8_f16: fn(std::integral_constant<Path, Path::mma_int8_f16>{}); return;
+    case Path::mma_f16:
+      // R8：sm70 fp16 后端没有按 chunk 切 staging 的实现。第一阶段禁用 chunk
+      // （plan 层把 qkv_chunk 强制成 0），这里必须**抛错**而不是静默走别的路径。
+      throw std::runtime_error(
+          "chunked attention: Path::mma_f16 does not support the chunked qkv path (disable qkv_chunk)");
   }
 }
 
@@ -945,6 +954,8 @@ void launch_spark_consume(const SparkCtx& ctx, const QkvChunkView& src, int star
 }
 
 std::size_t dense_workspace_bytes(Path path, int rows, int heads, bool unaliased) {
+  // sm70 fp16 后端：staging + FA2 scratch + 路由 scratch + CSR（host-only inline 算式）。
+  if (path == Path::mma_f16) return sol::sizes::total_bytes(rows, rows, heads);
   const std::size_t base = round_up(dense_bytes(path, rows, heads), 256);
   const std::size_t q_bytes = round_up(std::size_t(heads) * rows * head_dim, 256);
   const std::size_t qs_bytes = round_up(std::size_t(heads) * rows * sizeof(float), 256);
@@ -991,6 +1002,9 @@ DenseCtx dense_begin(Path path, int rows, int queries, int heads, bool has_lagge
                      const __nv_bfloat16* k_norm, const __nv_bfloat16* rope, float eps, __nv_bfloat16* attn_buf,
                      float* lagged_k_mean, float* lagged_v_peak, float* v_peak_next, cudaStream_t stream,
                      bool unaliased, int total_heads, int head_offset) {
+  if (path == Path::mma_f16)
+    throw std::runtime_error(
+        "chunked attention: Path::mma_f16 does not support the chunked qkv path (disable qkv_chunk)");
   const bool reuse_kv_stats = has_lagged && is_8bit(path);
   const int eff_total = total_heads > 0 ? total_heads : heads;
   DenseCtx ctx{

@@ -82,6 +82,28 @@ __global__ void reorder_rows_bf16_kernel(const __nv_bfloat16* __restrict__ src,
   }
 }
 
+// fp16 → bf16 + 行置换（上游接线用）。
+// 上游 Plan.order 是按 (head, row) 索引的（dense.cu:491 `order[h*rows + r]`），
+// 所以这里要把扁平索引拆成 (r, h, col) 再查 row_index。
+// dst[row_index[h*rows + r]] = bf16(src[r*width + h*128 + col])；
+// row_index 为 null 时逐行拷贝。active_rows > 0 时跳过 engine 行号 >= active_rows 的行。
+__global__ void convert_fp16_to_bf16_ordered_kernel(const __half* __restrict__ src,
+                                                     __nv_bfloat16* __restrict__ dst, long long rows,
+                                                     long long width, long long src_row_stride,
+                                                     long long dst_row_stride,
+                                                     const int* __restrict__ row_index, int active_rows) {
+  const long long idx = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= rows * width) return;
+  const long long row = idx / width;
+  const long long col = idx - row * width;
+  const long long h = col / kHeadDim;
+  const long long c = col - h * kHeadDim;
+  const long long dst_row = row_index ? row_index[h * rows + row] : row;
+  if (active_rows > 0 && dst_row >= active_rows) return;
+  dst[dst_row * dst_row_stride + h * kHeadDim + c] =
+      __nv_bfloat16(__half2float(src[row * src_row_stride + h * kHeadDim + c]));
+}
+
 constexpr int kThreads = 256;
 
 }  // namespace
@@ -100,6 +122,15 @@ void convert_fp16_to_bf16(const __half* src, __nv_bfloat16* dst, long long rows,
   const long long n = rows * width;
   convert_fp16_to_bf16_kernel<<<static_cast<int>((n + kThreads - 1) / kThreads), kThreads, 0, stream>>>(
       src, dst, rows, width, src_row_stride, dst_row_stride);
+}
+
+void convert_fp16_to_bf16_ordered(const __half* src, __nv_bfloat16* dst, long long rows, long long width,
+                                  long long src_row_stride, long long dst_row_stride, const int* row_index,
+                                  int active_rows, cudaStream_t stream) {
+  if (!src || !dst || rows <= 0 || width <= 0) return;
+  const long long n = rows * width;
+  convert_fp16_to_bf16_ordered_kernel<<<static_cast<int>((n + kThreads - 1) / kThreads), kThreads, 0, stream>>>(
+      src, dst, rows, width, src_row_stride, dst_row_stride, row_index, active_rows);
 }
 
 void convert_fp16_to_fp32(const __half* src, float* dst, long long n, cudaStream_t stream) {

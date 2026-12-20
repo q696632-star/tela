@@ -21,6 +21,8 @@ struct WarmShapeKey {
   bool liteca_accum = false;
   linear::Format weights = linear::Format::int8;
   linear::Path linear = linear::Path::base;
+  // 只是缓存键的默认值（不是分支）：建图前 gpu::profile::pick() 会用真实的
+  // precision 覆盖（sm_70 上是 Path::mma_f16）。
   attn::Path dense = attn::Path::mma_int8;
   attn::Path sparse = attn::Path::mma_int8;
   bool operator==(const WarmShapeKey&) const = default;
@@ -41,6 +43,8 @@ struct GraphKey {
   int liteca_va_begin = 0;
   linear::Format weights = linear::Format::int8;
   linear::Path linear = linear::Path::base;
+  // 只是缓存键的默认值（不是分支）：建图前 gpu::profile::pick() 会用真实的
+  // precision 覆盖（sm_70 上是 Path::mma_f16）。
   attn::Path dense = attn::Path::mma_int8;
   attn::Path sparse = attn::Path::mma_int8;
   std::uintptr_t stream = 0;

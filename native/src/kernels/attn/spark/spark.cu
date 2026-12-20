@@ -99,6 +99,9 @@ Buffers carve(void* workspace, const Dims& dims) {
 
 void run_spark_ordered(const Source& src, const SparkArgs& a, const std::int32_t* order, void* workspace, __nv_bfloat16* out,
                        Path path, cudaStream_t stream) {
+  if (path == Path::mma_f16)
+    throw std::runtime_error(
+        "spark: Path::mma_f16 is served by sol::attend_sol (sm_70 fp16 backend), not by the Spark path");
   const Dims dims = validate(src, a);
   const Buffers b = carve(workspace, dims);
   if (path == Path::mma_fp4) {

@@ -68,7 +68,30 @@ struct Shape {
   int warps = 4, stages = 2;
 };
 
-Source source(const Args& args, int queries);
+// 上游的「张量视图」：packed qkv（需要 norm/rope）或分离的 q/k/v（已经 norm+rope 过）。
+//
+// 这里放成 inline：`sol/attend_sol.cu` 在 arch 70 的独立目标里，不能依赖
+// attn.cu 的符号（否则 arch 70 的测试目标链接不上）。
+inline Source source(const Args& args, int queries) {
+  const long long width = 1LL * args.heads * head_dim;
+  if (args.q != nullptr) {
+    const long long q_stride = args.q_row_stride > 0 ? args.q_row_stride : width;
+    const long long kv_stride = args.kv_row_stride > 0 ? args.kv_row_stride : width;
+    return {.q = args.q, .k = args.k, .v = args.v, .row_stride = q_stride, .head_stride = head_dim,
+            .input = Input::normed, .q_norm = nullptr, .k_norm = nullptr, .rope = nullptr, .eps = 0.f,
+            .queries = queries, .reuse_tail = false, .kv_row_stride = kv_stride};
+  }
+  return {.q = args.qkv, .k = args.qkv + width, .v = args.qkv + 2 * width, .row_stride = 3 * width,
+          .head_stride = head_dim, .input = Input::qkv, .q_norm = args.q_norm, .k_norm = args.k_norm,
+          .rope = args.rope, .eps = args.eps, .queries = queries, .reuse_tail = false, .kv_row_stride = 3 * width};
+}
+
+// sm_70 (Volta) fp16 后端（PR3）：`attend()` 的 Path::mma_f16 分支入口。
+// 实现在 src/kernels/attn/sol/attend_sol.cu（arch 70 专用目标）。
+// 没有 sm_70 后端的构建由 src/kernels/attn/sol/sol_stub.cpp 提供抛错版本。
+namespace sol {
+void attend_sol(const Args& args, const Plan& plan, cudaStream_t stream);
+}
 
 Shape pick_shape(Path path, const Device& device);
 std::size_t dense_bytes(Path path, int rows, int heads);

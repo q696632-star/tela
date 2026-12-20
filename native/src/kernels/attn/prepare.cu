@@ -12,6 +12,7 @@
 #include <cuda_fp8.h>
 
 #include <algorithm>
+#include <stdexcept>
 
 namespace tela::attn {
 namespace {
@@ -20,7 +21,11 @@ constexpr int warps = 8, rows_per_warp = tile / warps;
 constexpr int k_sample_target = 31;
 constexpr int k_fp8_sum_group = 4;
 
-__host__ __device__ constexpr bool is_8bit(Path path) { return path != Path::mma_int8_f16; }
+// mma_f16 不走 8bit 量化路径：它由 sol::attend_sol（sm_70 fp16 后端）整条接管，
+// 永远不会进到这里；把它排除在 8bit 之外是为了不让任何模板实例化悄悄按 int8 处理（R15）。
+__host__ __device__ constexpr bool is_8bit(Path path) {
+  return path != Path::mma_int8_f16 && path != Path::mma_f16;
+}
 std::size_t v_bytes(Path path) { return is_8bit(path) ? 1 : 2; }
 
 __host__ __device__ constexpr float v_max(Path path) { return path == Path::mma_fp8 ? 0.98f : 127.f; }
@@ -397,6 +402,8 @@ __global__ void __launch_bounds__(warps * 32)
 template <Path path>
 void prepare(const Source& src, const std::int32_t* order, int rows, int heads, const DenseOperands& ops,
              cudaStream_t stream) {
+  static_assert(path != Path::mma_f16,
+                "Path::mma_f16 is served by sol::attend_sol (sm_70 fp16 backend), not by prepare_dense");
   const int tiles = div_up(rows, tile);
   const bool pdl = tela::kernels::device_supports_pdl();
   if constexpr (path == Path::mma_int8) {
@@ -466,6 +473,9 @@ void prepare_dense(Path path, const Source& src, const std::int32_t* order, int 
     case Path::mma_int8: return prepare<Path::mma_int8>(src, order, rows, heads, ops, stream);
     case Path::mma_fp4:
       return prepare_dense_fp4_120a(src, order, rows, heads, ops, k_default_fp4_pv_mode, stream);
+    case Path::mma_f16:
+      throw std::runtime_error(
+          "prepare_dense: Path::mma_f16 is served by sol::attend_sol (sm_70 fp16 backend), not by prepare_dense");
   }
 }
 

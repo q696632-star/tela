@@ -801,6 +801,9 @@ Shape pick_shape(Path path, const Device& device) {
       return device.smem_per_sm >= Smem<PvInt8, 3>::total_bytes + 1024 ? Shape{12, 3} : Shape{12, 2};
     case Path::mma_fp4:
       return pick_fp4_shape_120a(device, k_default_fp4_pv_mode);
+    case Path::mma_f16:
+      throw std::runtime_error(
+          "pick_shape: Path::mma_f16 is served by sol::attend_sol (sm_70 fp16 backend), not by the dense kernels");
   }
   return Shape{8, 3};
 }
@@ -841,6 +844,9 @@ void run_dense(Path path, const Source& src, const std::int32_t* order, int rows
     case Path::mma_fp4:
       return run_dense_fp4_120a(src, order, rows, heads, ops, shape, k_default_fp4_pv_mode, out, stream, eff_out_heads,
                                 eff_kv);
+    case Path::mma_f16:
+      throw std::runtime_error(
+          "run_dense: Path::mma_f16 is served by sol::attend_sol (sm_70 fp16 backend), not by the dense kernels");
   }
 }
 

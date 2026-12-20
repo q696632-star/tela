@@ -116,12 +116,16 @@ void apply_quant(Options& opts, std::string_view value) {
       {"nvfp4", {linear::Format::nvfp4, linear::Path::base}},
       {"nvfp4a8", {linear::Format::nvfp4, linear::Path::w4a8}},
   };
+  // "fp16" = mma_f16：sm_70 (Volta) 的 fp16 attention 后端（K/V 全 fp16）。
+  // "f16" 已经被 mma_int8_f16（K int8 / V fp16）占用，所以新路径只能叫别的名字（R13）。
   static constexpr std::pair<std::string_view, attn::Path> k_attn[] = {
       {"fp4", attn::Path::mma_fp4}, {"fp8", attn::Path::mma_fp8}, {"int8", attn::Path::mma_int8},
+      {"fp16", attn::Path::mma_f16},
   };
   static constexpr std::pair<std::string_view, attn::Path> k_attn_dense[] = {
       {"f16", attn::Path::mma_int8_f16}, {"fp4", attn::Path::mma_fp4},
       {"fp8", attn::Path::mma_fp8}, {"int8", attn::Path::mma_int8},
+      {"fp16", attn::Path::mma_f16},
   };
 
   if (part == "dit") {

@@ -17,12 +17,18 @@ enum class Path : std::uint8_t {
   mma_fp8,
   mma_int8,
   mma_fp4,
+  // sm_70 (Volta / V100) fp16 后端：K/V 全 fp16，不量化。
+  // Volta 没有 int8 / fp8 tensor core，也没有 ldmatrix（sm_75+），
+  // 所以上游的 int8/fp8 dense / spark 内核在 V100 上跑不了。
+  // 实现在 src/kernels/attn/sol/attend_sol.cu（arch 70 专用目标）。
+  mma_f16,
 };
 inline constexpr std::pair<std::string_view, Path> path_names[] = {
     {"mma_int8_f16", Path::mma_int8_f16},
     {"mma_fp8", Path::mma_fp8},
     {"mma_int8", Path::mma_int8},
-    {"mma_fp4", Path::mma_fp4}};
+    {"mma_fp4", Path::mma_fp4},
+    {"mma_f16", Path::mma_f16}};
 
 enum class Keys : std::uint8_t {
   all,

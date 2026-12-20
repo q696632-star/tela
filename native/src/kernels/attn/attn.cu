@@ -1,5 +1,6 @@
 #include "kernels/attn/attn.h"
 #include "kernels/attn/phases.h"
+#include "kernels/attn/sol/sol.h"
 #include "kernels/attn/spark/buffers.h"
 #include "kernels/attn/spark/reblock.h"
 
@@ -35,22 +36,11 @@ void attend_routed(const Args& args, const Plan& plan, const Source& src, cudaSt
 
 }
 
-Source source(const Args& args, int queries) {
-  const long long width = 1LL * args.heads * head_dim;
-  if (args.q != nullptr) {
-    const long long q_stride = args.q_row_stride > 0 ? args.q_row_stride : width;
-    const long long kv_stride = args.kv_row_stride > 0 ? args.kv_row_stride : width;
-    return {.q = args.q, .k = args.k, .v = args.v, .row_stride = q_stride, .head_stride = head_dim,
-            .input = Input::normed, .q_norm = nullptr, .k_norm = nullptr, .rope = nullptr, .eps = 0.f,
-            .queries = queries, .reuse_tail = false, .kv_row_stride = kv_stride};
-  }
-  return {.q = args.qkv, .k = args.qkv + width, .v = args.qkv + 2 * width, .row_stride = 3 * width,
-          .head_stride = head_dim, .input = Input::qkv, .q_norm = args.q_norm, .k_norm = args.k_norm,
-          .rope = args.rope, .eps = args.eps, .queries = queries, .reuse_tail = false, .kv_row_stride = 3 * width};
-}
-
 std::size_t workspace_bytes(Path path, int rows, int heads, int kv_rows) {
   const int eff_kv = kv_rows > 0 ? kv_rows : rows;
+  // sm_70 fp16 后端：staging + FA2 scratch + 路由 scratch + CSR（sol::sizes 是 host-only inline，
+  // 任何 arch 都能算，不需要链接 arch 70 的目标）。
+  if (path == Path::mma_f16) return sol::sizes::total_bytes(rows, eff_kv, heads);
   const std::size_t dense = dense_bytes(path, eff_kv, heads);
   if (kv_rows > 0 && kv_rows != rows) return dense;
   if (path != Path::mma_int8 && path != Path::mma_fp8 && path != Path::mma_fp4) return dense;
@@ -86,6 +76,13 @@ void attend(const Args& args, const Plan& plan, cudaStream_t stream) {
     throw std::runtime_error("attend: non-square kv_rows requires plan.order == nullptr");
   if (!separate && eff_kv != args.rows)
     throw std::runtime_error("attend: packed qkv requires kv_rows == rows");
+
+  // sm_70 (Volta) fp16 后端：必须在 dense / spark 分派**之前**拦截，
+  // 否则 mma_f16 会静默落到 int8/fp8 的内核上（R15）。
+  if (args.path == Path::mma_f16) {
+    sol::attend_sol(args, plan, stream);
+    return;
+  }
 
   Source src = source(args, plan.rows.active_rows);
   if (plan.rows.reuse == Reuse::load) src.reuse_tail = true;

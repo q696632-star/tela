@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <format>
+#include <iterator>
 #include <numbers>
 #include <stdexcept>
 #include <string>
@@ -39,11 +40,85 @@ namespace kernels = spectral::kernels;
 
 namespace {
 
-constexpr float k_min_start_sigma = 0.999f;
 constexpr float k_max_observed_sigma = 0.90f;
 constexpr float k_auto_min_scale = 0.65f;
 
 [[noreturn]] void reject(const std::string& what) { throw parse::ValidationError("spectral: " + what, "spectral"); }
+
+bool is_target_grid_cond(const layout::Segment& s, int full_h, int full_w) noexcept {
+  return s.kind == layout::Kind::cond && !s.is_sparse && s.h > 0 && s.w > 0 &&
+         std::int64_t(s.h) * patch == full_h && std::int64_t(s.w) * patch == full_w;
+}
+
+std::pair<int, int> stage_segment_grid(const layout::Segment& s, int full_h, int full_w, int new_h_lat,
+                                       int new_w_lat, double ref_scale) noexcept {
+  if (s.kind == layout::Kind::video || is_target_grid_cond(s, full_h, full_w)) return {new_h_lat, new_w_lat};
+  const int src_h_lat = s.h * patch, src_w_lat = s.w * patch;
+  if (s.kind == layout::Kind::ref_img && !s.is_sparse && ref_scale < 1.0)
+    return ref_stage_size(src_h_lat, src_w_lat, ref_scale);
+  return {src_h_lat, src_w_lat};
+}
+
+bool stage_shrinks_cond(const layout::Layout& full, int new_h_lat, int new_w_lat, double ref_scale) noexcept {
+  if (full.segments.empty() || full.segments.back().kind != layout::Kind::video) return false;
+  const layout::Segment& video = full.segments.back();
+  const int full_h = video.h * patch, full_w = video.w * patch;
+  for (const layout::Segment& s : full.segments) {
+    if (s.kind != layout::Kind::cond && s.kind != layout::Kind::ref_img) continue;
+    const auto [out_h, out_w] = stage_segment_grid(s, full_h, full_w, new_h_lat, new_w_lat, ref_scale);
+    if (out_h != s.h * patch || out_w != s.w * patch) return true;
+  }
+  return false;
+}
+
+std::pair<int, int> validate_stage_inputs(const layout::Layout& full, int new_h_lat, int new_w_lat, double ref_scale) {
+  if (!std::isfinite(ref_scale) || ref_scale <= 0.0 || ref_scale > 1.0)
+    throw std::runtime_error("spectral: ref_scale must be finite and in (0, 1]");
+  const auto video = std::find_if(full.segments.begin(), full.segments.end(),
+                                  [](const layout::Segment& s) { return s.kind == layout::Kind::video; });
+  if (video == full.segments.end()) throw std::runtime_error("spectral: resize_layout needs a video segment");
+  if (std::next(video) != full.segments.end())
+    throw std::runtime_error("spectral: resize_layout expects video to be the trailing layout segment");
+  for (const layout::Segment& s : full.segments) {
+    if (s.end < s.begin) throw std::runtime_error("spectral: invalid segment span");
+    const bool dense_grid = !s.is_sparse && (s.kind == layout::Kind::video || s.kind == layout::Kind::cond ||
+                                             s.kind == layout::Kind::ref_img);
+    if (dense_grid &&
+        (s.t <= 0 || s.h <= 0 || s.w <= 0 || std::int64_t(s.end - s.begin) != std::int64_t(s.t) * s.h * s.w))
+      throw std::runtime_error("spectral: dense segment row count disagrees with grid");
+  }
+  const int full_h = video->h * patch, full_w = video->w * patch;
+  if (new_h_lat <= 0 || new_w_lat <= 0 || new_h_lat % patch != 0 || new_w_lat % patch != 0)
+    throw std::runtime_error("spectral: a resized video latent of " + std::to_string(new_h_lat) + "x" +
+                             std::to_string(new_w_lat) + " does not split into 2x2 patches");
+  if (new_h_lat > full_h || new_w_lat > full_w)
+    throw std::runtime_error("spectral: resized video latent " + std::to_string(new_h_lat) + "x" +
+                             std::to_string(new_w_lat) + " exceeds full size " + std::to_string(full_h) + "x" +
+                             std::to_string(full_w));
+  return {full_h, full_w};
+}
+
+int compute_forced_full_step(const spectral::Config& config, Sampler sampler, std::span<const float> sigmas) noexcept {
+  const int steps = int(sigmas.size()) - 1;
+  if (steps <= 1) return 0;
+  if (config.mode != Mode::online) return steps - 1;
+  const spectral::TailPolicy policy = spectral_tail_policy(sampler);
+  int first_low_sigma = steps;
+  for (int s = 0; s < steps; ++s) {
+    if (double(sigmas[std::size_t(s)]) <= policy.min_full_sigma) {
+      first_low_sigma = s;
+      break;
+    }
+  }
+  return std::clamp(std::min(steps - policy.min_full_steps, first_low_sigma), 0, steps - 1);
+}
+
+std::size_t cond_ref_row_count(const layout::Layout& lay) noexcept {
+  std::size_t rows = 0;
+  for (const layout::Segment& s : lay.segments)
+    if (s.kind == layout::Kind::cond || s.kind == layout::Kind::ref_img) rows += std::size_t(s.end - s.begin);
+  return rows;
+}
 
 std::pair<int, int> online_start(const RunPlan& plan) {
   const float scale = plan.config.min_scale > 0.f ? plan.config.min_scale : k_auto_min_scale;
@@ -125,8 +200,8 @@ void repatchify_frame(const float* planes, int rows_h, int rows_w, float* rows) 
   }
 }
 
-void shrink_ref_segment(const float* src, int t, int in_h_lat, int in_w_lat, int out_h_lat, int out_w_lat,
-                        std::vector<float>& dst) {
+void shrink_segment(const float* src, int t, int in_h_lat, int in_w_lat, int out_h_lat, int out_w_lat,
+                    std::vector<float>& dst) {
   const int in_rows_h = in_h_lat / patch, in_rows_w = in_w_lat / patch;
   const int out_rows_h = out_h_lat / patch, out_rows_w = out_w_lat / patch;
   const std::size_t in_frame_floats = std::size_t(in_rows_h) * in_rows_w * video_in;
@@ -163,17 +238,38 @@ void check_request(const Request& request) {
   if (!request.mask_video.empty()) reject("is incompatible with a video mask (inpainting)");
   if (request.diff_diffusion) reject("is incompatible with diff-diffusion");
   if (!request.extra_layouts.empty()) reject("is incompatible with windowed mode");
-  if (request.layout_no_kf.rows > 0) reject("is incompatible with keyframe-until");
+  if (request.layout_no_kf.rows > 0 || request.layout_uncond_no_kf.rows > 0 || request.keyframe_until > 0.f ||
+      request.cond_video_no_kf_rows > 0 || request.cond_audio_no_kf_rows > 0)
+    reject("is incompatible with keyframe-until");
   if (!request.control_latent.empty()) reject("is incompatible with --controlnet");
-  if (request.sigmas.size() < 2) reject("needs at least one denoise step");
-  if (request.sigmas.front() < k_min_start_sigma)
-    reject("needs a pure-noise start (the first sigma is " + std::to_string(request.sigmas.front()) +
-           "); it is incompatible with partial-noise starts");
+  spectral::validate_sigmas(request.sigmas);
   if (request.stop_after_step > 0) reject("is incompatible with an early stop (--stop-after-step)");
   if (!request.guidance.is_default()) reject("is incompatible with --guidance / --slg");
   if (!supports_spectral_trace(request.sampler))
     reject("needs a supported single-stage sampler (lcm, euler, piflow, res_multistep or dpmpp_2m)");
   check_shape(request.spectral, request.video_t, request.video_h, request.video_w, int(request.sigmas.size()) - 1);
+  const std::size_t expected_cond_floats = cond_ref_row_count(request.layout) * video_in;
+  if (request.cond_video.size() != expected_cond_floats)
+    reject("cond_video size does not match layout cond/ref_img rows");
+  if (request.has_cfg()) {
+    const auto cond_ref_sig = [](const layout::Layout& lay) {
+      std::vector<std::tuple<layout::Kind, int, int, int, bool, int>> out;
+      for (const layout::Segment& s : lay.segments)
+        if (s.kind == layout::Kind::cond || s.kind == layout::Kind::ref_img)
+          out.emplace_back(s.kind, s.t, s.h, s.w, s.is_sparse, s.end - s.begin);
+      return out;
+    };
+    const auto video_sig = [](const layout::Layout& lay) {
+      std::vector<std::tuple<int, int, int>> out;
+      for (const layout::Segment& s : lay.segments)
+        if (s.kind == layout::Kind::video) out.emplace_back(s.t, s.h, s.w);
+      return out;
+    };
+    if (cond_ref_sig(request.layout) != cond_ref_sig(request.layout_uncond))
+      reject("layout_uncond cond/ref_img segments do not match layout");
+    if (video_sig(request.layout) != video_sig(request.layout_uncond))
+      reject("layout_uncond video grid does not match layout");
+  }
 }
 
 RunPlan make_run_plan(const Request& request) {
@@ -184,20 +280,27 @@ RunPlan make_run_plan(const Request& request) {
   plan.full_h = request.video_h, plan.full_w = request.video_w;
   plan.steps = int(request.sigmas.size()) - 1;
   plan.channels = latent_channels, plan.frames = request.video_t;
+  plan.forced_full_step = compute_forced_full_step(plan.config, request.sampler, plan.sigmas);
   if (plan.config.mode == Mode::fixed) plan.stages = parse_schedule(plan.config.schedule_spec, plan.full_h, plan.full_w, plan.steps);
   return plan;
 }
 
 std::pair<int, int> initial_size(const RunPlan& plan) {
   if (plan.steps <= 1) return {plan.full_h, plan.full_w};
-  return plan.config.mode == Mode::fixed ? fixed_size_at(plan, 0) : online_start(plan);
+  if (plan.config.mode == Mode::online) {
+    if (plan.forced_full_step <= 0) return {plan.full_h, plan.full_w};
+    return online_start(plan);
+  }
+  return fixed_size_at(plan, 0);
 }
 
 std::pair<int, int> next_size(const RunPlan& plan, int step, float t_cur, int cur_h, int cur_w,
                               const RingStats* stats) {
+  if (step < 0 || plan.steps <= 0 || std::size_t(plan.steps) + 1 != plan.sigmas.size())
+    throw std::runtime_error("spectral: invalid RunPlan or step index in next_size");
   const int next = step + 1;
   const std::pair<int, int> full{plan.full_h, plan.full_w};
-  if (next >= plan.steps - 1) return full;
+  if (next >= plan.forced_full_step || next >= plan.steps - 1) return full;
   if (plan.config.mode == Mode::fixed) {
     const auto [h, w] = fixed_size_at(plan, next);
     return {std::max(h, cur_h), std::max(w, cur_w)};
@@ -282,12 +385,8 @@ void shrink_planes_dct(const float* src, float* dst, int slices, int in_h, int i
   shrink_planes_with_matrices(src, dst, slices, in_h, in_w, out_h, out_w, ph.data(), pw.data(), tmp);
 }
 
-layout::Layout resize_layout(const layout::Layout& full, int new_h_lat, int new_w_lat, bool shrink_refs,
-                             double ref_scale) {
-  if (!shrink_refs || ref_scale >= 1.0) return layout::resize_video(full, new_h_lat, new_w_lat);
-  if (new_h_lat <= 0 || new_w_lat <= 0 || new_h_lat % patch || new_w_lat % patch)
-    throw std::runtime_error("layout: a resized video latent of " + std::to_string(new_h_lat) + "x" +
-                             std::to_string(new_w_lat) + " does not split into 2x2 patches");
+layout::Layout resize_layout(const layout::Layout& full, int new_h_lat, int new_w_lat, double ref_scale) {
+  const auto [full_h, full_w] = validate_stage_inputs(full, new_h_lat, new_w_lat, ref_scale);
   const auto position_of = [&](int row) { return full.positions.begin() + std::size_t(full.engine_row[row]) * 3; };
   std::vector<layout::Segment> segments;
   segments.reserve(full.segments.size());
@@ -311,18 +410,14 @@ layout::Layout resize_layout(const layout::Layout& full, int new_h_lat, int new_
     cursor += n;
   };
 
-  bool saw_video = false;
   for (const layout::Segment& s : full.segments) {
-    if (s.kind == layout::Kind::video) {
-      saw_video = true;
-      append_grid(s, new_h_lat, new_w_lat);
-      continue;
-    }
-    if (s.kind == layout::Kind::ref_img && !s.is_sparse) {
+    const bool resizable = !s.is_sparse && (s.kind == layout::Kind::video || s.kind == layout::Kind::cond ||
+                                            s.kind == layout::Kind::ref_img);
+    if (resizable) {
       const int src_h_lat = s.h * patch, src_w_lat = s.w * patch;
-      const auto [dst_h_lat, dst_w_lat] = ref_stage_size(src_h_lat, src_w_lat, ref_scale);
-      if (dst_h_lat < src_h_lat || dst_w_lat < src_w_lat) {
-        append_grid(s, dst_h_lat, dst_w_lat);
+      const auto [out_h_lat, out_w_lat] = stage_segment_grid(s, full_h, full_w, new_h_lat, new_w_lat, ref_scale);
+      if (out_h_lat != src_h_lat || out_w_lat != src_w_lat) {
+        append_grid(s, out_h_lat, out_w_lat);
         continue;
       }
     }
@@ -331,18 +426,18 @@ layout::Layout resize_layout(const layout::Layout& full, int new_h_lat, int new_
     segments.push_back({cursor, cursor + n, s.kind, s.t, s.h, s.w, s.is_sparse});
     cursor += n;
   }
-  if (!saw_video) throw std::runtime_error("layout: resize_layout needs a video segment");
   return layout::regroup(segments, positions, full.tags);
 }
 
-std::vector<float> shrink_cond_video(const layout::Layout& full, std::span<const float> cond_video, double ref_scale) {
-  std::size_t expected_rows = 0;
-  for (const layout::Segment& s : full.segments)
-    if (s.kind == layout::Kind::cond || s.kind == layout::Kind::ref_img) expected_rows += std::size_t(s.end - s.begin);
+std::vector<float> shrink_cond_video(const layout::Layout& full, std::span<const float> cond_video, int new_h_lat,
+                                     int new_w_lat, double ref_scale) {
+  const auto [full_h, full_w] = validate_stage_inputs(full, new_h_lat, new_w_lat, ref_scale);
+  const std::size_t expected_rows = cond_ref_row_count(full);
   if (cond_video.size() != expected_rows * video_in)
     throw std::runtime_error("spectral: cond_video row count mismatch (" + std::to_string(cond_video.size()) +
                              " floats, expected " + std::to_string(expected_rows * video_in) + ")");
-  if (ref_scale >= 1.0) return std::vector<float>(cond_video.begin(), cond_video.end());
+  if (!stage_shrinks_cond(full, new_h_lat, new_w_lat, ref_scale))
+    return std::vector<float>(cond_video.begin(), cond_video.end());
 
   std::vector<float> out;
   out.reserve(cond_video.size());
@@ -352,11 +447,11 @@ std::vector<float> shrink_cond_video(const layout::Layout& full, std::span<const
     const std::size_t n = std::size_t(s.end - s.begin);
     const float* seg_src = cond_video.data() + src_row * video_in;
     src_row += n;
-    if (s.kind == layout::Kind::ref_img && !s.is_sparse) {
+    if (!s.is_sparse) {
       const int src_h_lat = s.h * patch, src_w_lat = s.w * patch;
-      const auto [dst_h_lat, dst_w_lat] = ref_stage_size(src_h_lat, src_w_lat, ref_scale);
-      if (dst_h_lat < src_h_lat || dst_w_lat < src_w_lat) {
-        shrink_ref_segment(seg_src, s.t, src_h_lat, src_w_lat, dst_h_lat, dst_w_lat, out);
+      const auto [dst_h_lat, dst_w_lat] = stage_segment_grid(s, full_h, full_w, new_h_lat, new_w_lat, ref_scale);
+      if (dst_h_lat != src_h_lat || dst_w_lat != src_w_lat) {
+        shrink_segment(seg_src, s.t, src_h_lat, src_w_lat, dst_h_lat, dst_w_lat, out);
         continue;
       }
     }
@@ -376,7 +471,12 @@ Trace::Trace(Model& model, const Request& request, const plan::Settings& attenti
   run.video_sigmas = request.sigmas;
   run.shrink_refs = request.spectral.shrink_refs && should_shrink_refs(request.layout);
   std::tie(run.h, run.w) = initial_size(run.schedule);
-  if (run.h == run.schedule.full_h && run.w == run.schedule.full_w) return;
+  if (run.h == run.schedule.full_h && run.w == run.schedule.full_w) {
+    if (run.schedule.config.mode == Mode::online && run.schedule.forced_full_step <= 0)
+      log("spectral", std::format("bypassing coarse tracing (steps={}, forced_full_step={})", run.schedule.steps,
+                                  run.schedule.forced_full_step));
+    return;
+  }
 
   const Buffers& b = model.buffers;
   kernels::init_coarse(b.latents.noise, b.spectral_eps, b.x, b.spectral_scratch, run.slices, run.schedule.full_h,
@@ -388,26 +488,41 @@ Trace::Trace(Model& model, const Request& request, const plan::Settings& attenti
 
 void Trace::bind_size(cudaStream_t stream) {
   const bool at_full = run_->h == run_->schedule.full_h && run_->w == run_->schedule.full_w;
-  const bool shrink_now = run_->shrink_refs && !at_full;
   const double ref_scale =
-      shrink_now ? ref_scale_for_stage(run_->h, run_->w, run_->schedule.full_h, run_->schedule.full_w) : 1.0;
-  for (Lane& lane : lanes_) {
-    lane.layout = shrink_now ? resize_layout(*lane.branch.full, run_->h, run_->w, true, ref_scale)
-                             : layout::resize_video(*lane.branch.full, run_->h, run_->w);
-    detail::rebind_layout(*model_, attention_, lane.layout, lane.branch.rope, *lane.branch.resources,
-                          lane.branch.plan_state, stream);
-  }
-  if (shrink_now) {
-    run_->coarse_cond_video = shrink_cond_video(request_->layout, request_->cond_video, ref_scale);
-    detail::upload(model_->buffers.cond_video, run_->coarse_cond_video, stream);
-    run_->refs_shrunk = true;
-    log("spectral", std::format("speed ref_scale={:.3f} cond_rows={}->{}", ref_scale,
-                                request_->cond_video.size() / video_in, run_->coarse_cond_video.size() / video_in));
-  } else if (run_->refs_shrunk) {
+      (run_->shrink_refs && !at_full)
+          ? ref_scale_for_stage(run_->h, run_->w, run_->schedule.full_h, run_->schedule.full_w)
+          : 1.0;
+
+  std::vector<layout::Layout> next_layouts;
+  next_layouts.reserve(lanes_.size());
+  for (const Lane& lane : lanes_)
+    next_layouts.push_back(resize_layout(*lane.branch.full, run_->h, run_->w, ref_scale));
+
+  const bool need_shrink = !at_full && stage_shrinks_cond(request_->layout, run_->h, run_->w, ref_scale);
+  std::vector<float> shrunk;
+  if (need_shrink)
+    shrunk = shrink_cond_video(request_->layout, request_->cond_video, run_->h, run_->w, ref_scale);
+
+  const std::size_t full_cond_rows = request_->cond_video.size() / video_in;
+  const std::size_t expected_rows = need_shrink ? shrunk.size() / video_in : full_cond_rows;
+  if (expected_rows > full_cond_rows)
+    throw std::runtime_error("spectral: resized cond_video rows exceed full cond_video buffer");
+  for (const layout::Layout& lay : next_layouts)
+    if (cond_ref_row_count(lay) != expected_rows)
+      throw std::runtime_error("spectral: resized lane cond/ref_img row count disagrees with staged cond_video");
+
+  for (std::size_t i = 0; i < lanes_.size(); ++i)
+    detail::rebind_layout(*model_, attention_, next_layouts[i], lanes_[i].branch.rope, *lanes_[i].branch.resources,
+                          lanes_[i].branch.plan_state, stream);
+  if (need_shrink) {
+    detail::upload(model_->buffers.cond_video, shrunk, stream);
+    log("spectral", std::format("stage {}x{} ref_scale={:.3f} cond_rows={}->{}", run_->h, run_->w, ref_scale,
+                                full_cond_rows, expected_rows));
+  } else if (run_->cond_shrunk) {
     detail::upload(model_->buffers.cond_video, request_->cond_video, stream);
-    run_->coarse_cond_video.clear();
-    run_->refs_shrunk = false;
   }
+  for (std::size_t i = 0; i < lanes_.size(); ++i) lanes_[i].layout = std::move(next_layouts[i]);
+  run_->cond_shrunk = need_shrink;
   model_->buffers.qkv_stats_valid.fill(false);
   if (model_->graph_cache) model_->graph_cache->clear();
 }
@@ -572,7 +687,7 @@ void Trace::advance(int step, detail::StepHistory& hist, const float* step_noise
   std::pair<int, int> next{run.h, run.w};
   const bool at_full = run.h == run.schedule.full_h && run.w == run.schedule.full_w;
   if (!at_full && step + 1 < steps) {
-    const bool online = run.schedule.config.mode == Mode::online && step + 2 < steps;
+    const bool online = run.schedule.config.mode == Mode::online && step + 1 < run.schedule.forced_full_step;
     const bool observed = online && is_posterior_mean_sampler(request_->sampler) && run.video_sigma <= k_max_observed_sigma;
     const RingStats stats = observed ? observe_rings(stream) : RingStats{};
     next = next_size(run.schedule, step, run.video_sigma, run.h, run.w, observed ? &stats : nullptr);

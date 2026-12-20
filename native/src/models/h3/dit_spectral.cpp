@@ -149,6 +149,7 @@ void shrink_ref_segment(const float* src, int t, int in_h_lat, int in_w_lat, int
 }
 
 void check_shape(const spectral::Config& config, int video_t, int video_h, int video_w, int steps) {
+  spectral::validate_config(config);
   const int max_dim = kernels::k_max_spectral_dim;
   if (video_t <= 0 || video_h < patch || video_w < patch || video_h % patch || video_w % patch || video_h > max_dim || video_w > max_dim)
     reject("the video latent " + std::to_string(video_h) + "x" + std::to_string(video_w) + " must be even and at most " +

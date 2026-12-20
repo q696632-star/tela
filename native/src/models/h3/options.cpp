@@ -977,6 +977,7 @@ engine::CodecPaths make_codec_paths(const Options& o, bool refmod_only) {
 void check_spectral(const Options& options) {
   const spectral::Config& cfg = options.spectral;
   if (!cfg.active()) return;
+  spectral::validate_config(cfg);
   const auto conflict = [](const char* flag) {
     throw engine::ValidationError(std::string("spectral: cannot be combined with --") + flag, flag);
   };

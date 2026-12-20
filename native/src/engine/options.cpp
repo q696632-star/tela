@@ -81,7 +81,6 @@ void apply_spectral(Options& opts, std::string_view key, std::string_view value)
     if (rest.find('@') != std::string_view::npos) {
       next.mode = spectral::Mode::fixed;
       next.schedule_spec = std::string(trim(rest));
-      spectral::validate_schedule_syntax(next.schedule_spec);
     } else {
       next.mode = spectral::Mode::online;
       const std::vector<std::string_view> parts =
@@ -89,14 +88,12 @@ void apply_spectral(Options& opts, std::string_view key, std::string_view value)
       if (parts.size() > 2) fail(key, value, expected);
       if (!parts.empty()) next.delta = number<float>(key, value, parts[0]);
       if (parts.size() > 1) next.min_scale = number<float>(key, value, parts[1]);
-      if (!(next.delta > 0.f && next.delta < 1.f)) fail(key, value, "delta must be in (0, 1)");
-      if (!(next.min_scale == 0.f || (next.min_scale > 0.f && next.min_scale <= 1.f)))
-        fail(key, value, "min_scale must be 0 (auto) or in (0, 1]");
     }
   } else if (head != "off" || colon != std::string_view::npos) {
     fail(key, value,
          "wanted off, on[:<delta>[:<min_scale>]|:<schedule>], or speed[:<delta>[:<min_scale>]|:<schedule>]");
   }
+  spectral::validate_config(next);
   opts.spectral = std::move(next);
 }
 

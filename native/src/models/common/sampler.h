@@ -1,5 +1,7 @@
 #pragma once
 
+#include "models/common/spectral.h"
+
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -78,6 +80,10 @@ constexpr bool needs_step_noise(Sampler sampler) noexcept {
 
 constexpr bool supports_spectral_trace(Sampler sampler) noexcept {
   return stage_count(sampler) == 1 && (!needs_step_noise(sampler) || sampler == Sampler::lcm);
+}
+
+constexpr spectral::TailPolicy spectral_tail_policy(Sampler sampler) noexcept {
+  return sampler == Sampler::lcm ? spectral::TailPolicy{2, 0.5} : spectral::TailPolicy{1, 0.0};
 }
 
 constexpr bool is_posterior_mean_sampler(Sampler sampler) noexcept {

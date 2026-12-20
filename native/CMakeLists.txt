@@ -231,6 +231,8 @@ if(TELA_SM70_ATTN)
   add_library(tela_attn_sm70 OBJECT
     ${_tela_sm70_fa_dir}/flash_fwd_sparse_hdim128_sm70.cu
     src/kernels/attn/sol/flash_sm70.cu
+    src/kernels/attn/sol/route_sol.cu
+    src/kernels/attn/sol/convert_sol.cu
   )
   target_include_directories(tela_attn_sm70 PRIVATE
     ${PROJECT_SOURCE_DIR}/src
